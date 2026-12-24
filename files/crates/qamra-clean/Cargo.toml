@@ -1,0 +1,18 @@
+[package]
+name = "qamra-clean"
+description = "Finding what can be cleaned, and what holds a locked file."
+version.workspace = true
+edition.workspace = true
+license = "AGPL-3.0-or-later"
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+log.workspace = true
+rf-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+rf-win.workspace = true
+windows.workspace = true

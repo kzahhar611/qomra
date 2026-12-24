@@ -1,0 +1,744 @@
+//! The welcome and setup (SC-01 to SC-07), in a window of its own, once on the first start and again from Settings. Every step can be
+//! skipped, and going through without choosing anything changes nothing. The icons and the company theme are the look page's own
+//! ([`super::look`]), linking an account is the assistant's ([`super::assistant`]).
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use gpui_kit::assets::IconName as L;
+use gpui_kit::component::{Icon, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use qamra_assistant::provider::{Provider, Way};
+use rf_core::qamra::setup::{Flow, Looked, Mark, Said, Step, Verdict, opens};
+use rf_core::qamra::{Page, setup, tr};
+
+use super::cleaning::parts::{Look, badge, button, check, sub, title, words};
+use super::{assistant, look, window as tool_window};
+use crate::i18n::Lang;
+use crate::settings::{self, Settings, ThemePref};
+use crate::theme::Palette;
+use crate::qamra::text::{Para, para};
+
+/// There once the setup has been shown.
+fn seen_file() -> Option<PathBuf> {
+    settings::app_dir().map(|d| d.join("qamra-setup-seen"))
+}
+
+/// Called with every files window that opens: shows the setup when this is the first start.
+pub(crate) fn offer(cx: &mut App) {
+    static ASKED: AtomicBool = AtomicBool::new(false);
+    if ASKED.swap(true, Ordering::Relaxed) || crate::background::one_shot() {
+        return;
+    }
+    let asked = std::env::var("QAMRA_SETUP").ok();
+    let build_machine = std::env::var_os("GITHUB_ACTIONS").is_some();
+    cx.spawn(async move |cx| {
+        // (without a place to remember it in, it would come back with every start)
+        let seen = cx.background_executor().spawn(async { seen_file().is_none_or(|f| f.exists()) }).await;
+        if opens(asked.as_deref(), seen, build_machine) {
+            cx.update(open);
+        }
+    })
+    .detach();
+}
+
+/// Opens the setup, or brings it to the front: also from Settings.
+pub fn open(cx: &mut App) {
+    std::thread::spawn(|| {
+        let Some(f) = seen_file() else { return };
+        if let Err(e) = f.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| std::fs::write(&f, "")) {
+            log::warn!("setup: could not remember that it was shown: {e}");
+        }
+    });
+    tool_window::open_as(
+        tool_window::Kind::Setup,
+        size(px(1200.), px(800.)),
+        |_, cx| {
+            cx.new(|_| SetupView {
+                flow: Flow::default(),
+                scroll: ScrollHandle::new(),
+                look: None,
+                assistant: None,
+                wanted: None,
+                looked: Looked::default(),
+                asked: 0,
+            })
+            .into()
+        },
+        cx,
+    );
+}
+
+struct SetupView {
+    flow: Flow,
+    scroll: ScrollHandle,
+    /// Made with its step: their texts are in the language chosen before.
+    look: Option<(Entity<look::LookView>, Subscription)>,
+    assistant: Option<(Entity<assistant::AssistantView>, Subscription)>,
+    /// The provider picked in SC-03; not linked yet.
+    wanted: Option<Provider>,
+    looked: Looked,
+    /// Counts the looks at the PC: an answer to an older one is dropped.
+    asked: u64,
+}
+
+fn step_name(s: Step) -> &'static str {
+    match s {
+        Step::Language => tr("اللغة", "Language"),
+        Step::Look => tr("الشكل", "Look"),
+        Step::Check => tr("فحص الجهاز", "PC check"),
+        Step::Assistant => tr("المساعد", "Assistant"),
+        Step::Connect => tr("الربط", "Connect"),
+        Step::Ready => tr("جاهز", "Ready"),
+    }
+}
+
+/// A page of Windows' own settings.
+fn windows_settings(page: &'static str) {
+    std::thread::spawn(move || {
+        if let Err(e) = rf_win::shell::open(std::path::Path::new(page)) {
+            log::warn!("setup: {page} did not open: {e}");
+        }
+    });
+}
+
+/// Whether the other program Qomra is made of is where `qamra_tasks` starts it from.
+fn task_manager_there() -> bool {
+    std::env::var_os("QAMRA_TASK_MANAGER").filter(|v| !v.is_empty()).is_some_and(|p| PathBuf::from(p).is_file())
+}
+
+/// Windows' build and the free bytes of the disk that holds Qomra's data.
+#[cfg(windows)]
+fn of_windows() -> (u32, Option<u64>) {
+    let disk = settings::app_dir().and_then(|d| d.ancestors().last().map(PathBuf::from));
+    let free = disk.and_then(|d| rf_win::volume::volume_info(&d).ok()).filter(|v| v.total > 0).map(|v| v.free);
+    (rf_win::osver::build(), free)
+}
+#[cfg(not(windows))]
+fn of_windows() -> (u32, Option<u64>) {
+    (0, None)
+}
+
+/// Whether the PC is on the internet, as Windows knows it. Nothing is sent.
+#[cfg(windows)]
+fn online() -> Option<bool> {
+    use rf_win::sysstatus::network::{Reach, read_once};
+    let n = read_once();
+    n.available.then_some(n.reach == Reach::Internet)
+}
+#[cfg(not(windows))]
+fn online() -> Option<bool> {
+    None
+}
+
+/// Closes the window once what follows it is open: the program ends with its last window.
+fn close(window: &mut Window, cx: &mut App, first: impl FnOnce(&mut App) + 'static) {
+    let me = window.window_handle();
+    cx.defer(move |cx| {
+        first(cx);
+        let _ = me.update(cx, |_, window, _| window.remove_window());
+    });
+}
+
+#[cfg(windows)]
+fn dock_can_run() -> bool {
+    rf_win::taskbar_hide::guard_next_to_exe().is_file()
+}
+#[cfg(not(windows))]
+fn dock_can_run() -> bool {
+    false
+}
+
+impl SetupView {
+    fn linked(&self, cx: &App) -> Option<(Provider, Way)> {
+        self.assistant.as_ref().and_then(|(a, _)| a.read(cx).linked_to())
+    }
+
+    /// Gets ready what the step shows.
+    fn arrive(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.scroll.set_offset(point(px(0.), px(0.)));
+        match self.flow.now() {
+            Step::Look if self.look.is_none() => {
+                let v = look::setup_view(window, cx);
+                let sub = cx.observe(&v, |_, _, cx| cx.notify());
+                self.look = Some((v, sub));
+            }
+            Step::Check if self.asked == 0 => self.look_at_pc(cx),
+            // (Ready says whether one is linked, also after "Skip setup")
+            Step::Assistant | Step::Connect | Step::Ready if self.assistant.is_none() => {
+                let v = assistant::setup_view(window, cx);
+                let sub = cx.subscribe(&v, |v: &mut SetupView, a, _: &assistant::LinkSettled, cx| {
+                    if a.read(cx).linked_to().is_some() {
+                        v.wanted = None;
+                    } else if v.flow.now() == Step::Connect {
+                        v.flow.back();
+                    }
+                    cx.notify();
+                });
+                self.assistant = Some((v, sub));
+            }
+            _ => {}
+        }
+        cx.notify();
+    }
+
+    fn next(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let assistant = self.linked(cx).is_some() || self.wanted.is_some();
+        self.flow.next(assistant);
+        self.arrive(window, cx);
+    }
+
+    fn leave_to(&mut self, step: Option<Step>, window: &mut Window, cx: &mut Context<Self>) {
+        // the step first: giving up the link tells this view, which would go back by itself
+        match step {
+            Some(s) => self.flow.go(s),
+            None => {
+                self.flow.back();
+                // (nothing was linked there: the choice is the step to go back to)
+                if self.flow.now() == Step::Connect && self.linked(cx).is_none() {
+                    self.flow.back();
+                }
+            }
+        }
+        if let Some((a, _)) = &self.assistant {
+            a.update(cx, |a, cx| a.give_up_linking(cx));
+        }
+        self.arrive(window, cx);
+    }
+
+    fn set_language(&mut self, lang: Lang, cx: &mut Context<Self>) {
+        settings::update(cx, |s| s.language = lang);
+        self.look = None;
+        self.assistant = None;
+        cx.notify();
+    }
+
+    fn look_at_pc(&mut self, cx: &mut Context<Self>) {
+        self.asked += 1;
+        let asked = self.asked;
+        self.looked = Looked::default();
+        cx.spawn(async move |this, cx| {
+            let ((build, free), there) = cx.background_executor().spawn(async { (of_windows(), task_manager_there()) }).await;
+            let go_on = this.update(cx, |v: &mut SetupView, cx| {
+                if v.asked == asked {
+                    v.looked.windows = setup::windows(build);
+                    v.looked.room = setup::room(free);
+                    v.looked.parts = setup::parts(there);
+                    cx.notify();
+                }
+            });
+            if go_on.is_err() {
+                return;
+            }
+            let reached = cx.background_executor().spawn(async { online() }).await;
+            let _ = this.update(cx, |v, cx| {
+                if v.asked == asked {
+                    v.looked.internet = setup::internet(reached);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn connect(&mut self, way: Way, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(who), Some((a, _))) = (self.wanted, &self.assistant) else { return };
+        a.clone().update(cx, |a, cx| a.link_from_setup(who, way, cx));
+        self.next(window, cx);
+    }
+
+    /// Ends the setup and opens a tool.
+    fn first_task(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
+        match page {
+            Page::Assistant => assistant::open_check(cx),
+            page => tool_window::open(page, WeakEntity::new_invalid(), cx),
+        }
+        close(window, cx, |_| {});
+    }
+
+    fn finish(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        close(window, cx, |cx| {
+            if !crate::workspace::any_main_window(cx) {
+                crate::open_main_window_made(None, None, None, cx);
+            }
+        });
+    }
+
+    // -------------------------------------------------------------------------------------------- drawing
+
+    fn line(&self, p: &Palette, cx: &App) -> Div {
+        let linked = self.linked(cx).is_some();
+        let mut row = h_flex().w_full().flex_wrap().items_center().gap_3();
+        for (i, s) in Step::ALL.into_iter().enumerate() {
+            let mark = self.flow.mark(s, linked);
+            let filled = matches!(mark, Mark::Done | Mark::Now);
+            let dot = div()
+                .size(px(28.))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded_full()
+                .border_1()
+                .border_color(if filled { p.accent } else { p.text_tertiary })
+                .text_sm()
+                .font_weight(FontWeight::MEDIUM)
+                .map(|d| if filled { d.bg(p.accent).text_color(p.accent_text) } else { d.text_color(p.text_secondary) })
+                .map(|d| match mark {
+                    Mark::Done => d.child(Icon::new(L::Check).size(px(16.)).text_color(p.accent_text)),
+                    Mark::Skipped => d.child(Icon::new(L::Minus).size(px(16.)).text_color(p.text_secondary)),
+                    _ => d.child((i + 1).to_string()),
+                });
+            let name = step_name(s);
+            let label = if mark == Mark::Skipped { format!("{name}: {}", tr("اتخطى", "skipped")) } else { name.to_string() };
+            if i > 0 {
+                row = row.child(div().w(px(32.)).h(px(2.)).flex_shrink_0().bg(if s <= self.flow.now() { p.accent } else { p.border }));
+            }
+            row = row.child(
+                h_flex().gap_2().items_center().child(dot).child(
+                    div()
+                        .text_sm()
+                        .when(mark == Mark::Now, |d| d.font_weight(FontWeight::MEDIUM))
+                        .text_color(if mark == Mark::Now { p.text } else { p.text_secondary })
+                        .child(para(label)),
+                ),
+            );
+        }
+        row
+    }
+
+    fn heading(a: impl Into<Para>, b: impl Into<Para>, p: &Palette) -> Div {
+        v_flex()
+            .gap_2()
+            .child(div().text_size(px(30.)).line_height(px(40.)).font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(para(a)))
+            .child(div().text_base().text_color(p.text_secondary).child(para(b)))
+    }
+
+    /// A card of which one is chosen.
+    #[allow(clippy::too_many_arguments)]
+    fn choice(&self, id: &'static str, wide: f32, name: &'static str, about: &'static str, on: bool, p: &Palette, cx: &mut Context<Self>, run: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static) -> AnyElement {
+        h_flex()
+            .id(id)
+            .w(px(wide))
+            .max_w_full()
+            .min_h(px(80.))
+            .gap_4()
+            .p_4()
+            .items_center()
+            .rounded(px(12.))
+            .bg(if on { p.selection } else { p.card_bg })
+            // (the same room either way: choosing moves nothing)
+            .border_2()
+            .border_color(if on { p.accent } else { p.border })
+            .cursor_pointer()
+            .tab_index(0)
+            .hover(|s| s.border_color(p.accent))
+            .on_click(cx.listener(move |v, _, w, cx| run(v, w, cx)))
+            .child(words(name, about, p))
+            .child(
+                div()
+                    .size(px(20.))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_full()
+                    .border_1()
+                    .border_color(if on { p.accent } else { p.text_tertiary })
+                    .when(on, |d| d.child(div().size(px(10.)).rounded_full().bg(p.accent))),
+            )
+            .into_any_element()
+    }
+
+    fn language(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
+        let now = cx.global::<Settings>().language.resolve();
+        let arabic = Lang::from_code("ar");
+        v_flex()
+            .gap(px(28.))
+            .child(Self::heading(
+                tr("أهلًا بيك في قمرة", "Welcome to Qomra"),
+                tr("ملفاتك وجهازك ولقطاتك من مكان واحد. اختار لغتك ونبدأ.", "Your files, your PC and your screenshots in one place. Pick a language to start."),
+                p,
+            ))
+            .child(
+                h_flex()
+                    .w_full()
+                    .flex_wrap()
+                    .gap_4()
+                    .child(self.choice("su-ar", 472., "العربية", tr("من اليمين للشمال", "Right to left"), now == arabic, p, cx, move |v, _, cx| v.set_language(arabic, cx)))
+                    .child(self.choice("su-en", 472., "English", tr("من الشمال لليمين", "Left to right"), now == Lang::En, p, cx, |v, _, cx| v.set_language(Lang::En, cx))),
+            )
+    }
+
+    fn look_step(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
+        let Some((look, _)) = &self.look else { return v_flex() };
+        let (gallery, look) = (look.read(cx).at_gallery(), look.clone());
+        let now = cx.global::<Settings>().theme;
+        let mut modes = h_flex().w_full().flex_wrap().gap_4();
+        for (id, mode, name, about) in [
+            ("su-system", ThemePref::System, tr("حسب Windows", "Match Windows"), tr("يتغير مع جهازك", "Changes with your PC")),
+            ("su-light", ThemePref::Light, tr("فاتح", "Light"), tr("خلفية فاتحة", "Light background")),
+            ("su-dark", ThemePref::Dark, tr("غامق", "Dark"), tr("خلفية غامقة", "Dark background")),
+        ] {
+            modes = modes.child(self.choice(id, 304., name, about, now == mode, p, cx, move |_, _, cx| {
+                settings::update(cx, |s| s.theme = mode);
+                cx.notify();
+            }));
+        }
+        v_flex()
+            .gap(px(28.))
+            // (a preview and the company theme have their own headings)
+            .when(gallery, |d| {
+                d.child(Self::heading(
+                    tr("تحب شكل قمرة يبقى إزاي؟", "How should Qomra look?"),
+                    tr("مفيش حاجة هتتغير غير لو اخترت. وتقدر ترجع في أي وقت.", "Nothing changes unless you choose. You can go back any time."),
+                    p,
+                ))
+                .child(v_flex().gap_4().child(title(tr("الألوان", "Mode"), p)).child(modes))
+            })
+            .child(look)
+            // (the Dock needs the small program that brings Windows' taskbar back if the Dock ever stops: without it, no such choice)
+            .when(gallery && dock_can_run(), |d| d.child(self.dock_choice(p, cx)))
+    }
+
+    /// The Dock, off unless it is chosen: it takes the place of Windows' own taskbar, so the card says so before the choice.
+    fn dock_choice(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
+        let on = cx.global::<Settings>().dock_enabled;
+        let mut rows = h_flex().w_full().flex_wrap().gap_4();
+        for (id, dock, name, about) in [
+            ("su-taskbar", false, tr("شريط مهام Windows", "Windows taskbar"), tr("كل حاجة زي ما هي", "Everything stays as it is")),
+            (
+                "su-dock",
+                true,
+                tr("Dock قمرة", "Qomra Dock"),
+                tr("بيظهر مكان شريط المهام، ومعاه مركز التحكم والإشعارات", "Shows in place of the taskbar, with a control center and notifications"),
+            ),
+        ] {
+            rows = rows.child(self.choice(id, 464., name, about, on == dock, p, cx, move |_, _, cx| {
+                settings::update(cx, |s| s.dock_enabled = dock);
+                cx.notify();
+            }));
+        }
+        v_flex()
+            .gap_4()
+            .child(title(tr("شريط المهام", "Taskbar"), p))
+            .child(rows)
+            .child(div().text_sm().text_color(p.text_secondary).child(para(tr(
+                "الـ Dock بياخد كمان زر Windows وAlt+Tab. تقدر تقفله في أي وقت من إعدادات الـ Dock.",
+                "The Dock also takes over the Windows key and Alt+Tab. You can turn it off any time in Dock settings.",
+            ))))
+    }
+
+    fn check_step(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
+        let l = self.looked;
+        let verdict = l.verdict();
+        let (a, b) = match verdict {
+            Verdict::Checking => (tr("جهازك جاهز؟", "Is your PC ready?"), tr("بنشوف 4 حاجات، ومفيش حاجة بتتغير في جهازك.", "We check four things. Nothing on your PC changes.")),
+            Verdict::Good => (tr("جهازك جاهز", "Your PC is ready"), tr("كل حاجة تمام.", "Everything looks good.")),
+            Verdict::Offline => (
+                tr("تقدر تكمّل من غير نت", "You can go on offline"),
+                tr("المساعد بس هو اللي محتاج نت، وتقدر تربطه بعدين.", "Only the assistant needs the internet. You can connect it later."),
+            ),
+            Verdict::TooOld => (
+                tr("\u{200f}Windows محتاج تحديث", "Windows needs an update"),
+                tr("قمرة بتشتغل على Windows 10 إصدار 22H2 أو أحدث.", "Qomra works on Windows 10 version 22H2 or newer."),
+            ),
+            Verdict::Partial => (tr("تقدر تكمّل", "You can go on"), tr("فيه حاجة محتاجة تبص عليها، وتقدر ترجع لها بعدين.", "Something below needs a look. You can come back to it later.")),
+        };
+        let unknown = tr("Windows ما ردش علينا في دي", "Windows gave no answer to this");
+        let row = |icon: L, name: &'static str, said: Said, [checking, good, attention]: [&'static str; 3], fix: Option<AnyElement>| {
+            let (text, state) = match said {
+                Said::Checking => (checking, tr("بنفحص", "Checking")),
+                Said::Good => (good, tr("تمام", "Good")),
+                Said::Attention => (attention, tr("محتاج انتباه", "Needs attention")),
+                Said::Unknown => (unknown, tr("مش متاح", "Not available")),
+            };
+            h_flex()
+                .w_full()
+                .min_h(px(72.))
+                .gap_4()
+                .px_4()
+                .py_3()
+                .items_center()
+                .rounded(px(12.))
+                .bg(p.card_bg)
+                .border_1()
+                .border_color(p.border)
+                .child(Icon::new(icon).size(px(20.)).text_color(p.text_secondary))
+                .child(words(name, text, p))
+                .children(fix.filter(|_| said == Said::Attention))
+                .child(badge(state, said == Said::Attention, p))
+        };
+        let fix = |id: &'static str, label: &'static str, page: &'static str| Some(button(id, label, Look::Link, true, p).on_click(move |_, _, _| windows_settings(page)).into_any_element());
+        let free_up = button("su-clean", tr("فضّي مساحة", "Free up space"), Look::Link, true, p)
+            .on_click(cx.listener(|_, _, _, cx| tool_window::open(Page::Cleaning, WeakEntity::new_invalid(), cx)))
+            .into_any_element();
+        v_flex().gap(px(28.)).child(Self::heading(a, b, p)).child(
+            v_flex()
+                .w_full()
+                .gap_3()
+                .child(row(
+                    L::Monitor,
+                    tr("إصدار Windows", "Windows version"),
+                    l.windows,
+                    [tr("بنشوف الإصدار", "Reading the version"), tr("الإصدار مناسب لقمرة", "This version works with Qomra"), tr("الإصدار أقدم من المطلوب", "This version is too old")],
+                    fix("su-updates", tr("افتح التحديثات", "Open updates"), "ms-settings:windowsupdate"),
+                ))
+                .child(row(
+                    L::HardDrive,
+                    tr("المساحة الفاضية", "Free space"),
+                    l.room,
+                    [
+                        tr("بنشوف المساحة", "Reading the free space"),
+                        tr("فيه مساحة كفاية", "There is enough room"),
+                        tr("فاضي أقل من 1 جيجا. قمرة هتشتغل، والمساعد محتاج أكتر", "Less than 1 GB is free. Qomra works; the assistant needs more"),
+                    ],
+                    Some(free_up),
+                ))
+                .child(row(
+                    L::Globe,
+                    tr("الإنترنت", "Internet"),
+                    l.internet,
+                    [tr("بنتأكد من الاتصال", "Checking the connection"), tr("متصل", "Connected"), tr("مفيش اتصال دلوقتي", "No connection right now")],
+                    fix("su-net", tr("إعدادات الشبكة", "Network settings"), "ms-settings:network-status"),
+                ))
+                .child(row(
+                    L::Package,
+                    tr("المكونات", "Components"),
+                    l.parts,
+                    [
+                        tr("بنشوف الموجود عندك", "Looking at what you have"),
+                        tr("كل المطلوب موجود", "Everything needed is installed"),
+                        tr("مدير المهام مش موجود. هيفتح بداله بتاع Windows. ثبّت قمرة تاني عشان يرجع", "The task manager is missing. Windows' own opens instead. Install Qomra again to bring it back"),
+                    ],
+                    None,
+                )),
+        )
+    }
+
+    /// The provider that stands chosen: what was picked here, or the one that is linked.
+    fn chosen(&self, cx: &App) -> Option<Provider> {
+        self.wanted.or_else(|| self.linked(cx).map(|l| l.0))
+    }
+
+    fn assistant_step(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
+        let chosen = self.chosen(cx);
+        let linked = self.linked(cx).map(|l| l.0);
+        let mut cards = h_flex().w_full().flex_wrap().gap_4();
+        for (id, who, name, about) in [
+            ("su-chatgpt", Provider::ChatGpt, "ChatGPT", tr("بباقة ChatGPT بتاعتك", "With your ChatGPT plan")),
+            ("su-claude", Provider::Claude, "Claude", tr("محتاج باقة Pro أو أعلى", "Needs a Pro plan or higher")),
+            ("su-gemini", Provider::Gemini, "Gemini", tr("بحساب Google، من سن 18 سنة", "Google account, 18 or older")),
+        ] {
+            cards = cards.child(self.choice(id, 472., name, about, chosen == Some(who), p, cx, move |v, _, cx| {
+                // (the one that is linked already has nothing left to do)
+                v.wanted = (v.linked(cx).map(|l| l.0) != Some(who)).then_some(who);
+                cx.notify();
+            }));
+        }
+        // with one linked, "none" would have to unlink it: that is asked for in the next step
+        if linked.is_none() {
+            cards = cards.child(self.choice("su-none", 472., tr("من غير مساعد دلوقتي", "No assistant for now"), tr("كل أدوات قمرة هتشتغل عادي", "Every Qomra tool still works"), chosen.is_none(), p, cx, |v, _, cx| {
+                v.wanted = None;
+                cx.notify();
+            }));
+        }
+        let adult = self.assistant.as_ref().is_some_and(|(a, _)| a.read(cx).adult());
+        v_flex()
+            .gap(px(28.))
+            .child(Self::heading(
+                tr("تحب مساعد ذكي جوه قمرة؟", "Want an AI assistant inside Qomra?"),
+                tr("اختياري. وأي تغيير في جهازك بيستنى موافقتك.", "Optional. Every change on your PC waits for your approval."),
+                p,
+            ))
+            .child(cards)
+            .when(self.wanted == Some(Provider::Gemini), |d| {
+                d.child(
+                    h_flex()
+                        .id("su-adult")
+                        .gap_2()
+                        .items_center()
+                        .min_h(px(44.))
+                        .cursor_pointer()
+                        .tab_index(0)
+                        .child(check(adult, p))
+                        .child(div().text_sm().child(para(tr("عندي 18 سنة أو أكتر", "I am 18 or older"))))
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            if let Some((a, _)) = &v.assistant {
+                                a.clone().update(cx, |a, cx| a.set_adult(!adult, cx));
+                            }
+                            cx.notify();
+                        })),
+                )
+            })
+            .children(self.wanted.map(|who| {
+                sub(
+                    tr(
+                        "هننزّل {x} من المصدر الرسمي، بمثبّت {y} نفسه في نافذة قدامك. لو موجود عندك، مش هننزّل حاجة.",
+                        "We download {x} from the official source, with {y}'s own installer in a window you can see. If you have it, nothing is downloaded.",
+                    )
+                    .replace("{x}", who.client())
+                    .replace("{y}", who.company()),
+                    p,
+                )
+            }))
+    }
+
+    fn connect_step(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
+        let Some((a, _)) = &self.assistant else { return v_flex() };
+        if a.read(cx).linking() {
+            // (its page has room around it: this window has its own)
+            return v_flex().mx(px(-24.)).child(a.clone());
+        }
+        let Some((who, way)) = a.read(cx).linked_to() else { return v_flex() };
+        let a = a.clone();
+        let about = match way {
+            Way::Account => tr("بيستخدم باقة {x} بتاعتك", "Using your {x} plan").replace("{x}", who.name()),
+            Way::Key => tr("مربوط بـ API key، والتكلفة على حسابك عند {x}", "Connected with an API key, billed to your {x} account").replace("{x}", who.company()),
+        };
+        v_flex()
+            .gap(px(28.))
+            .child(Self::heading(tr("المساعد اتربط", "Your assistant is connected"), tr("بيقترح بس، وإنت اللي بتوافق.", "It only suggests. You approve."), p))
+            .child(
+                h_flex()
+                    .w_full()
+                    .min_h(px(72.))
+                    .gap_4()
+                    .px_4()
+                    .py_3()
+                    .items_center()
+                    .rounded(px(12.))
+                    .bg(p.card_bg)
+                    .border_1()
+                    .border_color(p.border)
+                    .child(Icon::new(L::CircleCheck).size(px(20.)).text_color(p.accent))
+                    .child(words(who.name(), about, p))
+                    .child(badge(tr("تمام", "Good"), false, p)),
+            )
+            .child(
+                h_flex().child(
+                    button("su-unlink", tr("افصل الحساب", "Disconnect"), Look::Plain, true, p).on_click(move |_, window, cx| a.update(cx, |a, cx| a.ask_unlink(true, window, cx))),
+                ),
+            )
+    }
+
+    fn ready(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
+        let linked = self.linked(cx).is_some();
+        let mut cards = h_flex().w_full().flex_wrap().items_stretch().gap_4();
+        for (id, icon, name, about, label, page) in [
+            ("su-scan", L::HardDrive, tr("القرص مليان بإيه؟", "What fills your disk?"), tr("شوف أكبر الفولدرات والملفات المكررة.", "See the biggest folders and duplicate files."), tr("افحص المساحة", "Scan storage"), Page::Cleaning),
+            ("su-pc", L::Activity, tr("إيه اللي مبطّأ الجهاز؟", "What slows your PC?"), tr("راجع البرامج اللي بتفتح مع Windows.", "Review apps that start with Windows."), tr("افحص الجهاز", "Check the PC"), Page::Assistant),
+            ("su-apps", L::AppWindow, tr("برامج مش محتاجها؟", "Apps you do not need?"), tr("شيلها ومعاها الملفات اللي بتسيبها.", "Remove them and the files they leave."), tr("راجع البرامج", "Review apps"), Page::Apps),
+        ] {
+            cards = cards.child(
+                v_flex()
+                    .w(px(304.))
+                    .gap_3()
+                    .p_4()
+                    .rounded(px(12.))
+                    .bg(p.card_bg)
+                    .border_1()
+                    .border_color(p.border)
+                    .child(Icon::new(icon).size(px(24.)).text_color(p.accent))
+                    .child(div().text_base().font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(para(name)))
+                    .child(div().flex_1().text_sm().text_color(p.text_secondary).child(para(about)))
+                    .child(h_flex().child(button(id, label, Look::Plain, true, p).on_click(cx.listener(move |v, _, w, cx| v.first_task(page, w, cx))))),
+            );
+        }
+        v_flex()
+            .gap(px(28.))
+            .child(Self::heading(
+                tr("قمرة جاهزة. تبدأ بإيه؟", "Qomra is ready. Where to first?"),
+                if linked { tr("المساعد معاك في أي صفحة.", "Your assistant is on every page.") } else { tr("المساعد مش مربوط. تقدر تربطه من الإعدادات.", "No assistant connected. You can connect one from Settings.") },
+                p,
+            ))
+            .child(cards)
+    }
+
+    /// The buttons at the bottom: the way on first.
+    fn actions(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
+        let step = self.flow.now();
+        let big = |id: &'static str, label: &'static str, look: Look, on: bool| button(id, label, look, on, p).min_h(px(44.)).text_base();
+        let go_on = |label: &'static str, cx: &mut Context<Self>| big("su-next", label, Look::Primary, true).on_click(cx.listener(|v, _, w, cx| v.next(w, cx)));
+        let again = |label: &'static str, look: Look, cx: &mut Context<Self>| big("su-again", label, look, true).on_click(cx.listener(|v, _, _, cx| v.look_at_pc(cx)));
+        let carry_on = tr("كمّل", "Continue");
+        let mut row = h_flex().w_full().flex_wrap().gap_3().items_center();
+        let mut skip = true;
+        let mut back = self.flow.can_go_back();
+        match step {
+            Step::Look => {
+                // while a company theme is being made, its own buttons lead
+                if self.look.as_ref().is_none_or(|(l, _)| l.read(cx).at_gallery() || l.read(cx).at_saved()) {
+                    row = row.child(go_on(carry_on, cx));
+                } else {
+                    back = false;
+                }
+            }
+            Step::Check => match self.looked.verdict() {
+                Verdict::TooOld => {
+                    row = row.child(again(tr("افحص تاني", "Check again"), Look::Primary, cx));
+                    skip = false;
+                }
+                Verdict::Offline | Verdict::Partial => row = row.child(go_on(carry_on, cx)).child(again(tr("جرّب تاني", "Try again"), Look::Plain, cx)),
+                Verdict::Checking | Verdict::Good => row = row.child(go_on(carry_on, cx)),
+            },
+            Step::Assistant => match self.wanted {
+                Some(who) => {
+                    let on = who != Provider::Gemini || self.assistant.as_ref().is_some_and(|(a, _)| a.read(cx).adult());
+                    row = row.child(big("su-get", tr("نزّل وكمّل", "Download and continue"), Look::Primary, on).when(on, |d| d.on_click(cx.listener(|v, _, w, cx| v.connect(Way::Account, w, cx)))));
+                }
+                None => row = row.child(go_on(carry_on, cx)),
+            },
+            Step::Connect if self.assistant.as_ref().is_some_and(|(a, _)| a.read(cx).linking()) => {
+                skip = false;
+                row = row.child(big("su-without", tr("كمّل من غير مساعد", "Continue without the assistant"), Look::Plain, true).on_click(cx.listener(|v, _, w, cx| {
+                    v.wanted = None;
+                    v.leave_to(Some(Step::Ready), w, cx);
+                })));
+            }
+            Step::Ready => {
+                skip = false;
+                row = row.child(big("su-open", tr("افتح قمرة", "Open Qomra"), Look::Primary, true).on_click(cx.listener(|v, _, w, cx| v.finish(w, cx))));
+            }
+            _ => row = row.child(go_on(carry_on, cx)),
+        }
+        row.when(back, |d| d.child(big("su-back", tr("رجوع", "Back"), Look::Plain, true).on_click(cx.listener(|v, _, w, cx| v.leave_to(None, w, cx)))))
+            .when(step == Step::Assistant && self.wanted.is_some(), |d| {
+                let on = self.wanted != Some(Provider::Gemini) || self.assistant.as_ref().is_some_and(|(a, _)| a.read(cx).adult());
+                d.child(big("su-key", tr("عندي API key", "I have an API key"), Look::Link, on).when(on, |d| d.on_click(cx.listener(|v, _, w, cx| v.connect(Way::Key, w, cx)))))
+            })
+            .when(skip, |d| {
+                d.child(big("su-skip", tr("تخطّى الإعداد", "Skip setup"), Look::Link, true).on_click(cx.listener(|v, _, w, cx| {
+                    v.wanted = None;
+                    v.flow.skip();
+                    v.arrive(w, cx);
+                })))
+            })
+            .when(step == Step::Check && self.looked.verdict() == Verdict::TooOld, |d| {
+                d.child(big("su-quit", tr("اقفل قمرة", "Close Qomra"), Look::Link, true).on_click(|_, _, cx| crate::quit_when_idle(cx)))
+            })
+    }
+}
+
+impl Render for SetupView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = Palette::for_window(window);
+        let inner = match self.flow.now() {
+            Step::Language => self.language(&p, cx),
+            Step::Look => self.look_step(&p, cx),
+            Step::Check => self.check_step(&p, cx),
+            Step::Assistant => self.assistant_step(&p, cx),
+            Step::Connect => self.connect_step(&p, cx),
+            Step::Ready => self.ready(&p, cx),
+        };
+        let column = || div().w_full().max_w(px(1008.)).mx_auto().px_6();
+        v_flex()
+            .size_full()
+            .text_color(p.text)
+            .child(column().pt(px(36.)).pb(px(28.)).child(self.line(&p, cx)))
+            .child(div().id("su-body").flex_1().min_h_0().w_full().overflow_y_scroll().track_scroll(&self.scroll).child(column().pb_6().child(inner)))
+            .child(column().pt_4().pb(px(32.)).child(self.actions(&p, cx)))
+    }
+}

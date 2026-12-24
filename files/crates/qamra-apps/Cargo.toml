@@ -1,0 +1,28 @@
+[package]
+name = "qamra-apps"
+description = "Installed apps: their files, removal, leftovers and per-app limits."
+version.workspace = true
+edition.workspace = true
+license = "AGPL-3.0-or-later"
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+log.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+# the elevated copy takes its job only when the file still has the digest the user approved (admin.rs)
+sha2.workspace = true
+# start-up entries: the reader's types and the "switched off" value Windows itself writes
+rf-startup.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+rf-win.workspace = true
+windows = { workspace = true, features = [
+    "ApplicationModel",
+    "Management_Deployment",
+    "Win32_NetworkManagement_WindowsFirewall",
+    "Win32_System_Environment",
+    "Win32_System_Services",
+    "Win32_System_TaskScheduler",
+] }

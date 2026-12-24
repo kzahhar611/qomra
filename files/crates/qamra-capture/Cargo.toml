@@ -1,0 +1,25 @@
+[package]
+name = "qamra-capture"
+description = "The screenshot editor's document and the step recorder."
+version.workspace = true
+edition.workspace = true
+license = "AGPL-3.0-or-later"
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+log.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+# (all five are in the tree already: the pictures' reading and writing, the shapes and the shaped Arabic text, the Word file and the
+# editable project, the PDF's streams, the pictures inside the one-file web page)
+image = { workspace = true, features = ["png", "jpeg", "webp", "bmp", "gif"] }
+resvg = { version = "0.46", default-features = false, features = ["text", "system-fonts", "memmap-fonts", "raster-images"] }
+zip.workspace = true
+flate2.workspace = true
+base64 = "0.22"
+
+[target.'cfg(windows)'.dependencies]
+rf-core.workspace = true
+rf-win.workspace = true
+windows.workspace = true

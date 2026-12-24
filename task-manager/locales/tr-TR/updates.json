@@ -1,0 +1,65 @@
+{
+  "updated": "Qomra {version} sürümüne güncellendi.",
+  "whatsNew": "Yenilikler",
+  "readyToast": "Qomra {version} yüklenmeye hazır",
+  "availableToast": "Qomra {version} kullanılabilir",
+  "view": "Görüntüle",
+  "openDialog": "Yenilikleri gör",
+  "button": {
+    "title": "Qomra {version} hazır. Yenilikleri görmek ve yüklemek için tıklayın",
+    "availableTitle": "Qomra {version} kullanılabilir. Yenilikleri görmek için tıklayın",
+    "downloadingTitle": "Qomra {version} indiriliyor. Bittiğinde yüklenebilir. Yenilikleri görmek için tıklayın"
+  },
+  "badge": {
+    "ready": "{version} sürümünü yükle",
+    "available": "Yeni sürüm {version}"
+  },
+  "menu": {
+    "view": "Yenilikleri gör",
+    "dismiss": "Bu sürüm için bana hatırlatma"
+  },
+  "dialog": {
+    "ready": "Qomra {version} hazır",
+    "available": "Qomra {version} kullanılabilir",
+    "downloading": "Qomra {version} indiriliyor",
+    "installing": "Yükleyici başlatılıyor",
+    "installed": "Qomra {version} sürümündeki yenilikler",
+    "current": "Geçerli sürüm",
+    "previous": "Güncellemeden önce",
+    "next": "Yeni sürüm",
+    "stable": "Kararlı",
+    "beta": "Beta",
+    "released": "Yayımlanma: {date}",
+    "verified": "İmza doğrulandı",
+    "source": "Kaynak: {source}",
+    "progress": "{total} içinden {received} indirildi",
+    "changes": {
+      "one": "{count} değişiklik",
+      "other": "{count} değişiklik"
+    },
+    "expandAll": "Tümünü genişlet",
+    "collapseAll": "Tümünü daralt",
+    "earlier": "Önceki sürümlerin notları GitHub'da.",
+    "empty": "Burada gösterilecek sürüm notu yok; GitHub'daki sürümlere bakın.",
+    "language": "Bu sürüm notlarının bir kısmı yalnızca Çince olarak mevcut.",
+    "hint": "Yükleme için yönetici izni gerekir. Qomra kısa süreliğine kapanır ve yükleme bittiğinde aynı sayfada yeniden açılır.",
+    "portable": "Taşınabilir sürüm otomatik olarak güncellenmez. Yeni sürümü sürüm sayfasından indirin.",
+    "github": "GitHub'da görüntüle",
+    "website": "Tüm değişiklik günlüğünü web sitesinde görüntüle",
+    "install": "Yeniden başlat ve güncelle",
+    "starting": "Başlatılıyor…",
+    "download": "İndir",
+    "later": "Daha sonra",
+    "close": "Kapat"
+  },
+  "service": {
+    "title": "Ayrıcalıklı hizmet güncellensin mi?",
+    "body": "Ayrıcalıklı hizmetin sürümü {serviceVersion}; bu, Qomra {version} ile eşleşmiyor. Bazı özellikler çalışmayabilir. Güncelleme için yönetici izni gerekir.",
+    "bodyOlder": "Ayrıcalıklı hizmet daha eski ve Qomra {version} ile uyumsuz. Güncellenene kadar hizmete bağlı işlemler ve veriler kullanılamaz. Güncelleme için yönetici izni gerekir.",
+    "confirm": "Hizmeti güncelle"
+  },
+  "notification": {
+    "ready": "Güncelleme indirildi ve imzası doğrulandı. Yenilikleri görmek ve yüklemek için tıklayın.",
+    "available": "Taşınabilir sürüm, yeni sürüm sürüm sayfasından indirilerek güncellenir. Yenilikleri görmek için tıklayın."
+  }
+}

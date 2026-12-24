@@ -1,0 +1,23 @@
+[package]
+name = "qamra-assistant"
+description = "The assistant: official AI clients, tools, plans, approval and undo."
+version.workspace = true
+edition.workspace = true
+license = "AGPL-3.0-or-later"
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+log.workspace = true
+rf-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+# the screen model of a terminal (cells, scrollback, alternate screen) and its VT parser, for a client that has a screen of its own;
+# Apache-2.0, pinned: its interface changes between versions
+alacritty_terminal = { version = "=0.26.0", default-features = false }
+unicode-bidi = "0.3"
+
+[target.'cfg(windows)'.dependencies]
+rf-win.workspace = true
+# Credential Manager for the API keys; a job object so that stopping a client also ends what it started
+windows = { workspace = true, features = ["Win32_Security_Credentials", "Win32_System_Console", "Win32_System_JobObjects"] }

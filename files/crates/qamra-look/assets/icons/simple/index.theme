@@ -1,0 +1,46 @@
+[Icon Theme]
+Name=Qomra Simple
+Comment=Original artwork for Qamra
+Directories=scalable/places,scalable/devices,scalable/mimetypes,24/places,24/devices,24/mimetypes
+
+[scalable/places]
+Context=Places
+Size=128
+MinSize=32
+MaxSize=512
+Type=Scalable
+
+[scalable/devices]
+Context=Devices
+Size=128
+MinSize=32
+MaxSize=512
+Type=Scalable
+
+[scalable/mimetypes]
+Context=MimeTypes
+Size=128
+MinSize=32
+MaxSize=512
+Type=Scalable
+
+[24/places]
+Context=Places
+Size=24
+MinSize=16
+MaxSize=31
+Type=Scalable
+
+[24/devices]
+Context=Devices
+Size=24
+MinSize=16
+MaxSize=31
+Type=Scalable
+
+[24/mimetypes]
+Context=MimeTypes
+Size=24
+MinSize=16
+MaxSize=31
+Type=Scalable

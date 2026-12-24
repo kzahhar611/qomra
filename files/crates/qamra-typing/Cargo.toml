@@ -1,0 +1,18 @@
+[package]
+name = "qamra-typing"
+description = "Turning text typed with the wrong keyboard layout into the right one."
+version.workspace = true
+edition.workspace = true
+license = "AGPL-3.0-or-later"
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+log.workspace = true
+rf-core.workspace = true
+rf-win.workspace = true
+windows.workspace = true

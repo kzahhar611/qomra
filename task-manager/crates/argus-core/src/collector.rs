@@ -1,0 +1,1665 @@
+//! Combines system and process sampling into one snapshot.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+
+#[cfg(windows)]
+use crate::app_windows;
+use crate::app_windows::TaskbarWindow;
+use crate::diagnostics::sample_phase;
+#[cfg(windows)]
+use crate::diagnostics::startup_phase;
+#[cfg(windows)]
+use crate::gpu_process::GpuProcessTracker;
+use crate::gpu_process::{GpuAdapters, GpuEngineUsage, ProcessGpu};
+use crate::hardware::Hardware;
+#[cfg(windows)]
+use crate::hardware::{BusyGpuSet, HardwareTracker};
+use crate::identity::NtBirthTicks;
+#[cfg(test)]
+use crate::identity::ProcessBirthMs;
+use crate::leaks::{Leak, LeakTracker};
+#[cfg(windows)]
+use crate::meta::MetaStore;
+#[cfg(windows)]
+use crate::net_process::{LocalTrace, NetworkFailure, NetworkRetry, NetworkTracker, StartError};
+use crate::process::ProcessRow;
+#[cfg(windows)]
+use crate::process::ProcessTracker;
+use crate::sessions::LogonSession;
+#[cfg(windows)]
+use crate::sessions::SessionTracker;
+#[cfg(windows)]
+use crate::system::SystemTracker;
+use crate::system::{CompressionStore, CycleUsage, SystemStats};
+
+/// Source of host-wide system metrics, sessions, and memory compression counters.
+pub trait SystemSource {
+    fn sample(&mut self) -> SystemStats;
+    fn logical_cpus(&self) -> u32;
+    fn precise_idle_fraction(&self) -> Option<f64>;
+    fn compression_store(&self) -> Option<CompressionStore>;
+    fn sessions(&mut self) -> Vec<LogonSession>;
+}
+
+/// Source of process rows, idle-cycle usage, and taskbar windows.
+pub trait ProcessSource {
+    fn sample_started(&self) -> Option<Instant>;
+    fn set_extra_counters(&mut self, rows: crate::ExtraCounters);
+    fn set_background(&mut self, _background: bool) {}
+    fn prefetch(&mut self, _logical_cpus: u32) {}
+    fn sample(&mut self, logical_cpus: u32, precise_idle_fraction: Option<f64>) -> Vec<ProcessRow>;
+    fn cycle_usage(&self) -> Option<&CycleUsage>;
+    fn taskbar_windows(&self) -> Vec<TaskbarWindow>;
+    /// Raw creation time, whether the PID is held open, and the first
+    /// observation of this instance in the current run of snapshots.
+    fn instance(&self, _pid: u32) -> Option<(NtBirthTicks, bool, Instant)> {
+        None
+    }
+}
+
+/// Source of per-process GPU engine activity and memory residency.
+pub trait GpuSource {
+    fn sample(&mut self) -> HashMap<u32, ProcessGpu>;
+    /// Asynchronous sources retain the original start time on repeated reads.
+    /// Synchronous sources use the time immediately before `sample`.
+    fn reading_started(&self) -> Option<Instant> {
+        None
+    }
+    fn memory_available(&self) -> [bool; 2];
+    fn unknown_adapters(&self) -> &HashSet<u64>;
+    fn set_adapters(&mut self, adapters: GpuAdapters);
+    fn is_stopped(&self) -> bool {
+        false
+    }
+    /// Recreates the tracker when adapters appear after starting with none.
+    fn from_adapters(_adapters: GpuAdapters) -> Option<Self>
+    where
+        Self: Sized,
+    {
+        None
+    }
+}
+
+/// Source of device-level hardware telemetry and GPU adapter enumeration.
+pub trait HardwareSource {
+    fn sample(&mut self, busy_gpus: &[u64]) -> Hardware;
+    fn gpu_node_engine(&self, luid: u64, node: u32) -> Option<usize>;
+    fn refresh_gpus(&mut self, unknown: &HashSet<u64>);
+    fn gpu_adapters(&self) -> GpuAdapters;
+    fn gpu_needs_refresh(&self) -> bool {
+        false
+    }
+}
+
+#[cfg(windows)]
+pub struct WinSystemSource {
+    system: SystemTracker,
+    sessions: SessionTracker,
+}
+
+#[cfg(windows)]
+impl WinSystemSource {
+    pub fn new() -> Self {
+        Self {
+            system: startup_phase("collector.system", SystemTracker::new),
+            sessions: startup_phase("collector.sessions", SessionTracker::new),
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Default for WinSystemSource {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(windows)]
+impl SystemSource for WinSystemSource {
+    fn sample(&mut self) -> SystemStats {
+        sample_phase("system", || self.system.sample())
+    }
+
+    fn logical_cpus(&self) -> u32 {
+        self.system.logical_cpus()
+    }
+
+    fn precise_idle_fraction(&self) -> Option<f64> {
+        self.system.precise_idle_fraction()
+    }
+
+    fn compression_store(&self) -> Option<CompressionStore> {
+        crate::system::compression_store()
+    }
+
+    fn sessions(&mut self) -> Vec<LogonSession> {
+        sample_phase("sessions", || self.sessions.sample())
+    }
+}
+
+#[cfg(windows)]
+impl ProcessSource for ProcessTracker {
+    fn sample_started(&self) -> Option<Instant> {
+        ProcessTracker::sample_started(self)
+    }
+
+    fn set_extra_counters(&mut self, rows: crate::ExtraCounters) {
+        ProcessTracker::set_extra_counters(self, rows);
+    }
+
+    fn set_background(&mut self, background: bool) {
+        ProcessTracker::set_background(self, background);
+    }
+
+    fn prefetch(&mut self, logical_cpus: u32) {
+        ProcessTracker::prefetch(self, logical_cpus);
+    }
+
+    fn sample(&mut self, logical_cpus: u32, precise_idle_fraction: Option<f64>) -> Vec<ProcessRow> {
+        ProcessTracker::sample(self, logical_cpus, precise_idle_fraction)
+    }
+
+    fn cycle_usage(&self) -> Option<&CycleUsage> {
+        ProcessTracker::cycle_usage(self)
+    }
+
+    fn taskbar_windows(&self) -> Vec<TaskbarWindow> {
+        sample_phase("app-windows", app_windows::windows)
+    }
+
+    fn instance(&self, pid: u32) -> Option<(NtBirthTicks, bool, Instant)> {
+        ProcessTracker::instance(self, pid)
+    }
+}
+
+#[cfg(windows)]
+impl GpuSource for GpuProcessTracker {
+    fn sample(&mut self) -> HashMap<u32, ProcessGpu> {
+        GpuProcessTracker::sample(self)
+    }
+
+    fn reading_started(&self) -> Option<Instant> {
+        GpuProcessTracker::reading_started(self)
+    }
+
+    fn memory_available(&self) -> [bool; 2] {
+        GpuProcessTracker::memory_available(self)
+    }
+
+    fn unknown_adapters(&self) -> &HashSet<u64> {
+        GpuProcessTracker::unknown_adapters(self)
+    }
+
+    fn set_adapters(&mut self, adapters: GpuAdapters) {
+        GpuProcessTracker::set_adapters(self, adapters);
+    }
+
+    fn is_stopped(&self) -> bool {
+        GpuProcessTracker::is_stopped(self)
+    }
+
+    fn from_adapters(adapters: GpuAdapters) -> Option<Self> {
+        GpuProcessTracker::new(adapters)
+    }
+}
+
+#[cfg(windows)]
+impl HardwareSource for HardwareTracker {
+    fn sample(&mut self, busy_gpus: &[u64]) -> Hardware {
+        HardwareTracker::sample(self, BusyGpuSet(busy_gpus))
+    }
+
+    fn gpu_node_engine(&self, luid: u64, node: u32) -> Option<usize> {
+        HardwareTracker::gpu_node_engine(self, luid, node)
+    }
+
+    fn refresh_gpus(&mut self, unknown: &HashSet<u64>) {
+        HardwareTracker::refresh_gpus(self, unknown);
+    }
+
+    fn gpu_adapters(&self) -> GpuAdapters {
+        HardwareTracker::gpu_adapters(self)
+    }
+
+    fn gpu_needs_refresh(&self) -> bool {
+        HardwareTracker::gpu_needs_refresh(self)
+    }
+}
+
+#[cfg(windows)]
+pub type Collector =
+    CollectorWith<WinSystemSource, ProcessTracker, GpuProcessTracker, HardwareTracker>;
+
+/// Local ETW only. The service can supply readings independently of this state.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LocalNetworkState {
+    #[default]
+    Unknown,
+    Starting,
+    Running,
+    AccessDenied,
+    SystemLoggersFull,
+    SessionsFull,
+    ProviderLimit,
+    Other(u32),
+    Stopped,
+}
+
+#[cfg(windows)]
+impl From<NetworkFailure> for LocalNetworkState {
+    fn from(reason: NetworkFailure) -> Self {
+        match reason {
+            NetworkFailure::AccessDenied => Self::AccessDenied,
+            NetworkFailure::SystemLoggersFull => Self::SystemLoggersFull,
+            NetworkFailure::SessionsFull => Self::SessionsFull,
+            NetworkFailure::ProviderLimit => Self::ProviderLimit,
+            NetworkFailure::Other(code) => Self::Other(code),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Snapshot {
+    #[serde(deserialize_with = "crate::serde_intern::flex_u64")]
+    pub seq: u64,
+    /// Unix ms when the sample was taken.
+    #[serde(deserialize_with = "crate::serde_intern::flex_i64")]
+    pub timestamp: i64,
+    pub system: SystemStats,
+    pub hardware: Hardware,
+    pub processes: Vec<ProcessRow>,
+    /// Processes that appear to leak handles or processes (`leaks.rs`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub leaks: Vec<Leak>,
+    /// The sessions a user is signed in to: a process belongs to the user of
+    /// its session, and to the system where its session is not listed.
+    pub sessions: Vec<LogonSession>,
+    /// Show per-process network readings. An elevated host reserves the column
+    /// during local startup, before any rates are available.
+    pub process_network: bool,
+    pub local_network: LocalNetworkState,
+    /// The windows the taskbar shows buttons for, front to back
+    /// (`app_windows::windows`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub windows: Vec<crate::app_windows::TaskbarWindow>,
+}
+
+/// Snapshot in progress whose integrated-GPU supplement is deferred until
+/// external service enrichment (such as kernel sensors) has run.
+pub struct SnapshotBuilder(Snapshot);
+
+impl SnapshotBuilder {
+    pub fn snapshot_mut(&mut self) -> &mut Snapshot {
+        &mut self.0
+    }
+
+    pub fn seal(mut self) -> Snapshot {
+        self.0.hardware.supplement_integrated_gpu();
+        self.0
+    }
+}
+
+#[cfg(windows)]
+struct LocalNetwork<T = NetworkTracker> {
+    tracker: Option<T>,
+    state: LocalNetworkState,
+    elevated: bool,
+    name: String,
+    ownership: Option<fn(bool)>,
+    retry: NetworkRetry,
+    retry_quota: bool,
+    restart_at: Option<Instant>,
+    started_at: Option<Instant>,
+    restarts: u32,
+}
+
+#[cfg(windows)]
+impl<T: LocalTrace> LocalNetwork<T> {
+    const MAX_RESTARTS: u32 = 5;
+
+    fn new() -> Self {
+        Self {
+            tracker: None,
+            state: LocalNetworkState::Unknown,
+            elevated: false,
+            name: String::new(),
+            ownership: None,
+            retry: NetworkRetry::default(),
+            retry_quota: false,
+            restart_at: None,
+            started_at: None,
+            restarts: 0,
+        }
+    }
+
+    fn defer(&mut self, name: &str, elevated: bool, ownership: fn(bool)) {
+        if self.state == LocalNetworkState::Unknown {
+            self.name = name.to_owned();
+            self.elevated = elevated;
+            self.ownership = Some(ownership);
+            self.state = LocalNetworkState::Starting;
+        }
+    }
+
+    fn start(
+        &mut self,
+        now: Instant,
+        factory: impl FnOnce(&str) -> Result<T, StartError>,
+    ) -> Result<(), NetworkFailure> {
+        self.restart_at = None;
+        self.retry_quota = false;
+        match self.retry.start_local_with(&self.name, now, factory) {
+            Ok(tracker) => {
+                self.tracker = Some(tracker);
+                self.started_at = Some(now);
+                self.state = LocalNetworkState::Running;
+                if let Some(owned) = self.ownership {
+                    owned(true);
+                }
+                Ok(())
+            }
+            Err(reason) => {
+                self.state = reason.into();
+                self.retry_quota =
+                    reason.is_quota() && self.elevated && self.restarts < Self::MAX_RESTARTS;
+                if !reason.is_quota()
+                    && reason != NetworkFailure::AccessDenied
+                    && (1..Self::MAX_RESTARTS).contains(&self.restarts)
+                {
+                    self.restart_at = Some(now + Duration::from_secs(60));
+                }
+                Err(reason)
+            }
+        }
+    }
+
+    fn poll(&mut self, now: Instant, factory: impl FnOnce(&str) -> Result<T, StartError>) {
+        let restart = self.restart_at.is_some_and(|due| now >= due);
+        let quota = self.retry_quota && self.retry.due(now);
+        if self.state != LocalNetworkState::Starting && !restart && !quota {
+            return;
+        }
+        // Initial quota retries have no cap. Once a consumer has stopped, a
+        // failed restart still counts against the cap if it hits a quota.
+        if restart || self.restarts > 0 {
+            self.restarts += 1;
+        }
+        let _ = self.start(now, factory);
+    }
+
+    fn sample(&mut self, processes: &mut [ProcessRow], now: Instant) -> bool {
+        let Some(tracker) = &mut self.tracker else {
+            return self.elevated && self.state == LocalNetworkState::Starting;
+        };
+        if !tracker.sample(processes) {
+            self.tracker = None;
+            self.state = LocalNetworkState::Stopped;
+            if let Some(owned) = self.ownership {
+                owned(false);
+            }
+            self.started_at = None;
+            if self.restarts < Self::MAX_RESTARTS {
+                let seconds = match self.restarts {
+                    0 => 10,
+                    1 => 30,
+                    _ => 60,
+                };
+                self.restart_at = Some(now + Duration::from_secs(seconds));
+            }
+            return false;
+        }
+        if self.restarts > 0
+            && self
+                .started_at
+                .is_some_and(|at| now.duration_since(at) >= Duration::from_secs(600))
+        {
+            self.restarts = 0;
+        }
+        true
+    }
+}
+
+pub struct CollectorWith<S, P, G, H> {
+    system: S,
+    processes: P,
+    leaks: LeakTracker,
+    /// When each taskbar window that has not responded since stopped.
+    hung_windows: crate::app_windows::HungWindows,
+    hardware: H,
+    /// Per-process GPU usage, absent without an adapter the performance page lists.
+    gpu_processes: Option<G>,
+    /// When the GPUs were last enumerated again.
+    gpus_enumerated: Option<Instant>,
+    #[cfg(windows)]
+    network: LocalNetwork,
+    /// `GPU 0 - 3D` labels by adapter LUID and engine, shared by every process.
+    engine_labels: HashMap<(u64, Arc<str>), Arc<str>>,
+    engine_ids: HashMap<(u64, u32, u32), Arc<str>>,
+    gpu_index: Vec<(u64, usize)>,
+    gpu_totals: HashMap<(u64, u32, u32), f32>,
+    /// By PID, the instance that had it as the counters were read
+    /// (`ProcessSource::instance`).
+    gpu_owners: HashMap<u32, (NtBirthTicks, bool)>,
+    seq: u64,
+}
+
+#[cfg(windows)]
+impl Collector {
+    /// Creates a collector and takes a priming sample, so the first real
+    /// snapshot already has meaningful rates.
+    pub fn new(meta: Arc<MetaStore>) -> Self {
+        Self::with_counter_start(meta, false)
+    }
+
+    /// Keep rate baselines but let optional PDH providers finish opening
+    /// after the task manager's first snapshot if they are not ready yet.
+    pub fn for_task_manager(meta: Arc<MetaStore>) -> Self {
+        Self::with_counter_start(meta, true)
+    }
+
+    fn with_counter_start(meta: Arc<MetaStore>, defer_counters: bool) -> Self {
+        let system = WinSystemSource::new();
+        let mut processes = startup_phase("collector.processes", || ProcessTracker::new(meta));
+        startup_phase("collector.prime-processes", || {
+            processes.sample(system.logical_cpus(), system.precise_idle_fraction())
+        });
+        let hardware = startup_phase("collector.hardware", || {
+            HardwareTracker::with_counter_start(defer_counters)
+        });
+        // Processes are measured on the adapters the performance page lists.
+        let mut gpu_processes = startup_phase("collector.gpu-pdh", || {
+            GpuProcessTracker::new(hardware.gpu_adapters())
+        });
+        if defer_counters && let Some(tracker) = &mut gpu_processes {
+            tracker.defer_counter_init();
+        }
+        Self::with_sources(system, processes, hardware, gpu_processes)
+    }
+
+    /// Has the rows tell their files' signatures, as `store` checks them.
+    pub fn set_signatures(&mut self, store: Arc<crate::signatures::SignatureStore>) {
+        self.processes.set_signatures(store);
+    }
+
+    /// Standalone probes start the reader immediately.
+    pub fn enable_process_network(&mut self, session_name: &str) -> bool {
+        if self.network.tracker.is_some() {
+            return true;
+        }
+        self.network.name = session_name.to_owned();
+        self.network.elevated = crate::privilege::is_elevated();
+        self.network
+            .start(Instant::now(), NetworkTracker::try_start)
+            .is_ok()
+    }
+
+    /// Reserve the local decision until the sampler publishes its first snapshot.
+    pub fn defer_process_network(&mut self, name: &str, elevated: bool, ownership: fn(bool)) {
+        self.network.defer(name, elevated, ownership);
+    }
+
+    /// The local restart schedule runs independently of service coverage.
+    pub fn poll_process_network(&mut self) -> LocalNetworkState {
+        self.network.poll(Instant::now(), NetworkTracker::try_start);
+        self.network.state
+    }
+}
+
+impl<S, P, G, H> CollectorWith<S, P, G, H>
+where
+    S: SystemSource,
+    P: ProcessSource,
+    G: GpuSource,
+    H: HardwareSource,
+{
+    pub fn with_sources(system: S, processes: P, hardware: H, gpu_processes: Option<G>) -> Self {
+        Self {
+            system,
+            processes,
+            leaks: LeakTracker::new(),
+            hung_windows: Default::default(),
+            hardware,
+            gpu_processes,
+            gpus_enumerated: None,
+            #[cfg(windows)]
+            network: LocalNetwork::new(),
+            engine_labels: HashMap::new(),
+            engine_ids: HashMap::new(),
+            gpu_index: Vec::new(),
+            gpu_totals: HashMap::new(),
+            gpu_owners: HashMap::new(),
+            seq: 0,
+        }
+    }
+
+    /// Start of the latest accepted process query, retained while a query is
+    /// pending or fails. Roster-only updates do not advance this observation.
+    pub fn process_sample_started(&self) -> Option<Instant> {
+        self.processes.sample_started()
+    }
+
+    /// Which process rows carry the counters only optional columns and the
+    /// details pane show (`ProcessRow::extra`), from the next sample on.
+    pub fn set_extra_counters(&mut self, rows: crate::ExtraCounters) {
+        self.processes.set_extra_counters(rows);
+    }
+
+    /// Marks whether the host window is hidden or minimized so background
+    /// ticks avoid per-process priority queries unused by monitors or history.
+    pub fn set_background(&mut self, background: bool) {
+        self.processes.set_background(background);
+    }
+
+    pub fn sample(&mut self) -> Snapshot {
+        self.sample_unsealed().seal()
+    }
+
+    pub fn sample_unsealed(&mut self) -> SnapshotBuilder {
+        // The GPU counters name processes by PID alone. They are read first,
+        // so the process snapshot started below shows which instance still
+        // has each PID after the read; `gpu_owners` notes which had it before.
+        let poll_started = Instant::now();
+        let gpu_usage = sample_phase("gpu-processes", || {
+            self.gpu_processes
+                .as_mut()
+                .map(|tracker| (tracker.sample(), tracker.memory_available()))
+        });
+        let gpu_read = Instant::now();
+        self.gpu_owners.clear();
+        if let Some((usage, _)) = &gpu_usage {
+            // A delayed or repeated PDH reading can predate the previous
+            // process snapshot, even when that snapshot holds a handle now.
+            let started = self
+                .gpu_processes
+                .as_ref()
+                .and_then(GpuSource::reading_started)
+                .unwrap_or(poll_started);
+            let processes = &self.processes;
+            self.gpu_owners.extend(usage.keys().filter_map(|&pid| {
+                let (birth, held, first_seen) = processes.instance(pid)?;
+                (first_seen <= started).then_some((pid, (birth, held)))
+            }));
+        }
+        let reserve = self.gpu_owners.len() + 16;
+        if self.gpu_owners.capacity() > reserve * 2 {
+            self.gpu_owners.shrink_to(reserve);
+        }
+        let mut system = self.system.sample();
+        let logical_cpus = self.system.logical_cpus();
+        let precise_idle = self.system.precise_idle_fraction();
+        self.processes.prefetch(logical_cpus);
+        let busy_gpus = gpu_usage
+            .as_ref()
+            .map(|(usage, _)| busy_gpu_luids(usage))
+            .unwrap_or_default();
+        let mut hardware = self.hardware.sample(&busy_gpus);
+        let mut processes = sample_phase("processes", || {
+            self.processes.sample(logical_cpus, precise_idle)
+        });
+        if let Some((usage, available)) = gpu_usage {
+            // A late reply from a query started before the read shows nothing
+            // of who had the PIDs after it.
+            let listed_after_read = self
+                .processes
+                .sample_started()
+                .is_some_and(|started| started >= gpu_read);
+            self.attach_gpu_usage(
+                usage,
+                available,
+                listed_after_read,
+                &mut processes,
+                &mut hardware,
+            );
+        }
+        self.follow_gpu_changes();
+        #[cfg(windows)]
+        let (process_network, local_network) = {
+            let visible = self.network.sample(&mut processes, Instant::now());
+            (visible, self.network.state)
+        };
+        #[cfg(not(windows))]
+        let (process_network, local_network) = (false, LocalNetworkState::Unknown);
+
+        let sessions = self.system.sessions();
+
+        let mut windows = self.processes.taskbar_windows();
+        self.hung_windows.carry(&mut windows);
+        let apps: HashSet<u32> = windows.iter().map(|w| w.pid).collect();
+        for p in &mut processes {
+            p.app_window = apps.contains(&p.pid);
+        }
+
+        // Where the processor clock checks out, total and per-processor usage
+        // come from idle cycles over the processes' own interval: the time
+        // counters' figures stay only where it does not.
+        system.finish_with_processes(
+            self.processes.cycle_usage(),
+            self.system.compression_store(),
+            &processes,
+        );
+
+        self.seq += 1;
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or_default();
+        self.leaks.observe(timestamp, &processes);
+        SnapshotBuilder(Snapshot {
+            seq: self.seq,
+            timestamp,
+            system,
+            hardware,
+            processes,
+            leaks: self.leaks.findings().to_vec(),
+            sessions,
+            process_network,
+            local_network,
+            windows,
+        })
+    }
+
+    /// Re-enumerates GPUs when PDH reports an unknown LUID (driver restart or
+    /// hot-plug), when an existing adapter stops answering (eGPU unplug / TDR),
+    /// or periodically when starting with zero hardware GPUs; at most every 10s.
+    fn follow_gpu_changes(&mut self) {
+        #[cfg(windows)]
+        if crate::standby::active().is_none() {
+            return;
+        }
+        const INTERVAL: Duration = Duration::from_secs(10);
+        let unknown = self
+            .gpu_processes
+            .as_ref()
+            .map(G::unknown_adapters)
+            .cloned()
+            .unwrap_or_default();
+        if unknown.is_empty() && !self.hardware.gpu_needs_refresh() {
+            return;
+        }
+        if self
+            .gpus_enumerated
+            .is_some_and(|at| at.elapsed() < INTERVAL)
+        {
+            return;
+        }
+        self.gpus_enumerated = Some(Instant::now());
+        sample_phase("gpu-enumerate", || self.hardware.refresh_gpus(&unknown));
+        let adapters = self.hardware.gpu_adapters();
+        // Labels carry adapter numbers, which follow the new order.
+        self.engine_labels.clear();
+        self.engine_ids.clear();
+        if adapters.listed.is_empty() {
+            self.gpu_processes = None;
+        } else if let Some(tracker) = &mut self.gpu_processes
+            && !tracker.is_stopped()
+        {
+            tracker.set_adapters(adapters);
+        } else {
+            self.gpu_processes = G::from_adapters(adapters);
+        }
+    }
+
+    /// `listed_after_read`: the process snapshot whose rows are not reused
+    /// started after the counters were read.
+    fn attach_gpu_usage(
+        &mut self,
+        mut usage: HashMap<u32, ProcessGpu>,
+        available: [bool; 2],
+        listed_after_read: bool,
+        processes: &mut [ProcessRow],
+        hardware: &mut Hardware,
+    ) {
+        if usage.is_empty() && !available.iter().any(|available| *available) {
+            return;
+        }
+        // Adapters are numbered as on the performance page.
+        self.gpu_index.clear();
+        self.gpu_index.extend(
+            hardware
+                .gpus
+                .iter()
+                .enumerate()
+                .filter_map(|(i, g)| g.info.id.parse().ok().map(|id| (id, i))),
+        );
+        let lookup_adapter = |index: &[(u64, usize)], luid: u64| {
+            index.iter().find(|&&(id, _)| id == luid).map(|&(_, i)| i)
+        };
+        // Aggregate the same query window by physical node. Taking the maximum
+        // of already-reduced process percentages would lose secondary engines.
+        self.gpu_totals.clear();
+        for engine in usage.values().flat_map(|g| &g.engines) {
+            let total = self
+                .gpu_totals
+                .entry((engine.luid, engine.physical, engine.node))
+                .or_default();
+            *total = (*total + engine.util).min(100.0);
+        }
+        for (&(luid, physical, node), &util) in &self.gpu_totals {
+            if let Some(i) = lookup_adapter(&self.gpu_index, luid) {
+                let engine = if physical == 0 {
+                    self.hardware.gpu_node_engine(luid, node)
+                } else {
+                    None
+                };
+                hardware.gpus[i].include_process_engine(engine, util);
+            }
+        }
+        let reserve = self.gpu_totals.len() + 16;
+        if self.gpu_totals.capacity() > reserve * 2 {
+            self.gpu_totals.shrink_to(reserve);
+        }
+        for p in processes {
+            p.gpu_dedicated = available[0].then_some(0);
+            p.gpu_shared = available[1].then_some(0);
+            let Some(g) = usage.remove(&p.pid) else {
+                continue;
+            };
+            // The PID may have passed from one process to another around the
+            // read. The row's instance had it throughout when it was held open
+            // from before the read until after it, or listed with it both
+            // before the read and in a snapshot started after it. Any other
+            // row, new or with the PID's previous owner, skips this round.
+            let owned = self.gpu_owners.get(&p.pid).is_some_and(|&(birth, held)| {
+                !p.counters_pending
+                    && birth.to_birth_ms() == p.create_time
+                    && (held || (listed_after_read && !p.sample_reused))
+                    && self
+                        .processes
+                        .instance(p.pid)
+                        .is_some_and(|(after, _, _)| after == birth)
+            });
+            if !owned {
+                continue;
+            }
+            p.gpu = g.util;
+            p.gpu_dedicated = g.dedicated;
+            p.gpu_shared = g.shared;
+            p.gpu_engine = g.engine.as_ref().map(|(luid, name)| {
+                self.engine_labels
+                    .entry((*luid, name.clone()))
+                    .or_insert_with(|| match lookup_adapter(&self.gpu_index, *luid) {
+                        Some(i) => format!("GPU {i} - {name}").into(),
+                        None => name.clone(),
+                    })
+                    .clone()
+            });
+            for engine in g.engines {
+                let adapter_index = lookup_adapter(&self.gpu_index, engine.luid);
+                let name = self
+                    .engine_labels
+                    .entry((engine.luid, engine.name.clone()))
+                    .or_insert_with(|| match adapter_index {
+                        Some(i) => format!("GPU {i} - {}", engine.name).into(),
+                        None => engine.name.clone(),
+                    })
+                    .clone();
+                let id = self
+                    .engine_ids
+                    .entry((engine.luid, engine.physical, engine.node))
+                    .or_insert_with(|| {
+                        format!("{}:{}:{}", engine.luid, engine.physical, engine.node).into()
+                    })
+                    .clone();
+                p.gpu_engines.push(GpuEngineUsage {
+                    id,
+                    name,
+                    util: engine.util,
+                });
+            }
+        }
+    }
+}
+
+fn busy_gpu_luids(usage: &HashMap<u32, ProcessGpu>) -> Vec<u64> {
+    let mut luids: Vec<u64> = usage
+        .values()
+        .flat_map(|g| &g.engines)
+        .filter(|e| e.util > 0.0)
+        .map(|e| e.luid)
+        .collect();
+    luids.sort_unstable();
+    luids.dedup();
+    luids
+}
+
+#[cfg(all(test, windows))]
+mod network_tests {
+    use super::*;
+    use crate::net_process::Stage;
+
+    struct FakeTrace(bool);
+
+    impl LocalTrace for FakeTrace {
+        fn source_name(&self) -> &'static str {
+            "test"
+        }
+
+        fn sample(&mut self, _: &mut [ProcessRow]) -> bool {
+            self.0
+        }
+    }
+
+    fn pending(elevated: bool) -> LocalNetwork<FakeTrace> {
+        let mut network = LocalNetwork::new();
+        network.defer("test", elevated, |_| {});
+        network
+    }
+
+    fn failure(code: u32) -> StartError {
+        StartError {
+            system: (Stage::StartSystem, 1450),
+            manifest: (Stage::EnableProvider, code),
+        }
+    }
+
+    fn unexpected(_: &str) -> Result<FakeTrace, StartError> {
+        panic!("unexpected local start")
+    }
+
+    #[test]
+    fn access_denied_hides_the_column_and_ends_local_attempts() {
+        let now = Instant::now();
+        for elevated in [true, false] {
+            let mut local = pending(elevated);
+            local.poll(now, |_| Err(failure(5)));
+            assert!(!local.sample(&mut [], now));
+            assert_eq!(local.state, LocalNetworkState::AccessDenied);
+            local.poll(now + Duration::from_secs(3600), unexpected);
+        }
+    }
+
+    #[test]
+    fn only_elevated_hosts_retry_quota_failures_and_only_when_due() {
+        let start = Instant::now();
+        let at = |s| start + Duration::from_secs(s);
+        let mut standard = pending(false);
+        standard.poll(start, |_| Err(failure(1450)));
+        assert_eq!(standard.state, LocalNetworkState::ProviderLimit);
+        standard.poll(at(3600), unexpected);
+
+        let mut local = pending(true);
+        for seconds in [0, 30, 90, 210, 510, 1110] {
+            if seconds > 0 {
+                local.poll(at(seconds - 1), unexpected);
+            }
+            let mut attempted = false;
+            local.poll(at(seconds), |_| {
+                attempted = true;
+                Err(failure(1450))
+            });
+            assert!(attempted);
+            assert_eq!(local.state, LocalNetworkState::ProviderLimit);
+        }
+        local.poll(at(1709), unexpected);
+        local.poll(at(1710), |_| Ok(FakeTrace(true)));
+        assert_eq!(local.state, LocalNetworkState::Running);
+        assert!(local.sample(&mut [], at(1710)));
+        local.poll(at(3600), unexpected);
+    }
+
+    #[test]
+    fn stopped_consumers_restart_at_most_five_times() {
+        let mut now = Instant::now();
+        let mut local = pending(true);
+        local.poll(now, |_| Ok(FakeTrace(false)));
+        for delay in [10, 30, 60, 60, 60] {
+            assert!(!local.sample(&mut [], now));
+            assert_eq!(local.state, LocalNetworkState::Stopped);
+            now += Duration::from_secs(delay);
+            local.poll(now - Duration::from_millis(1), unexpected);
+            local.poll(now, |_| Ok(FakeTrace(false)));
+            assert_eq!(local.state, LocalNetworkState::Running);
+        }
+        assert!(!local.sample(&mut [], now));
+        local.poll(now + Duration::from_secs(3600), unexpected);
+    }
+
+    #[test]
+    fn restart_failures_are_bounded_and_access_denied_ends_restarts() {
+        let start = Instant::now();
+        let at = |s| start + Duration::from_secs(s);
+        for (code, attempts) in [
+            (5, &[10][..]),
+            (87, &[10, 70, 130, 190, 250]),
+            (1450, &[10, 40, 100, 220, 520]),
+        ] {
+            let mut local = pending(true);
+            local.poll(start, |_| Ok(FakeTrace(false)));
+            assert!(!local.sample(&mut [], start));
+            for &seconds in attempts {
+                local.poll(at(seconds - 1), unexpected);
+                local.poll(at(seconds), |_| Err(failure(code)));
+                assert_eq!(local.state, LocalNetworkState::from(failure(code).reason()));
+            }
+            assert_eq!(local.restarts as usize, attempts.len());
+            local.poll(at(3600), unexpected);
+        }
+    }
+
+    #[test]
+    fn healthy_session_restores_the_short_restart_delay() {
+        let start = Instant::now();
+        let at = |s| start + Duration::from_secs(s);
+        let mut local = pending(true);
+        local.poll(start, |_| Ok(FakeTrace(false)));
+        assert!(!local.sample(&mut [], start));
+        local.poll(at(10), |_| Ok(FakeTrace(true)));
+        assert!(local.sample(&mut [], at(610)));
+        local.tracker.as_mut().unwrap().0 = false;
+        assert!(!local.sample(&mut [], at(611)));
+        local.poll(at(620), unexpected);
+        local.poll(at(621), |_| Ok(FakeTrace(true)));
+        assert_eq!(local.state, LocalNetworkState::Running);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn busy_gpu_luids_tracks_only_adapters_with_positive_process_engine_load() {
+        use crate::gpu_process::ProcessGpuEngine;
+        let mut usage = HashMap::new();
+        usage.insert(
+            100,
+            ProcessGpu {
+                util: 47.0,
+                engines: vec![
+                    ProcessGpuEngine {
+                        luid: 11,
+                        physical: 0,
+                        node: 0,
+                        name: "3D".into(),
+                        util: 47.0,
+                    },
+                    ProcessGpuEngine {
+                        luid: 22,
+                        physical: 0,
+                        node: 1,
+                        name: "Copy".into(),
+                        util: 0.0,
+                    },
+                ],
+                ..Default::default()
+            },
+        );
+        assert_eq!(busy_gpu_luids(&usage), vec![11]);
+    }
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "samples live GPU counters for three seconds"]
+    fn live_gpu_snapshot_keeps_process_and_device_engine_totals_consistent() {
+        let mut collector = Collector::new(MetaStore::new());
+        for _ in 0..3 {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            let snapshot = collector.sample();
+            let mut engines: HashMap<&str, f32> = HashMap::new();
+            for process in &snapshot.processes {
+                let peak = process
+                    .gpu_engines
+                    .iter()
+                    .map(|e| e.util)
+                    .fold(0.0, f32::max);
+                assert!((peak - process.gpu).abs() < 0.01);
+                for engine in &process.gpu_engines {
+                    let value = engines.entry(&engine.id).or_default();
+                    *value = (*value + engine.util).min(100.0);
+                }
+            }
+            for gpu in &snapshot.hardware.gpus {
+                let prefix = format!("{}:", gpu.info.id);
+                let peak = engines
+                    .iter()
+                    .filter(|(id, _)| id.starts_with(&prefix))
+                    .map(|(_, v)| *v)
+                    .fold(0.0, f32::max);
+                assert!(
+                    gpu.util + 0.01 >= peak,
+                    "device {}% below process engine {}%",
+                    gpu.util,
+                    peak
+                );
+                println!(
+                    "{}: total={:.2}% process engines={:.2}% source={:?}",
+                    gpu.info.name, gpu.util, peak, gpu.util_source
+                );
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "enumerates live GPUs and samples their counters"]
+    fn a_gpu_missing_from_a_stale_list_returns_after_one_sample() {
+        use crate::gpu_process::{GpuAdapters, GpuMemoryLayout};
+        let mut collector = Collector::new(MetaStore::new());
+        let real = collector.hardware.gpu_adapters();
+        if real.listed.is_empty() {
+            return;
+        }
+        // As after a driver update: the list holds a LUID that is gone and
+        // lacks the adapter's new one.
+        collector.hardware.forget_gpus();
+        collector
+            .gpu_processes
+            .as_mut()
+            .unwrap()
+            .set_adapters(GpuAdapters {
+                listed: HashMap::from([(0xDEAD_BEEF, GpuMemoryLayout::Discrete)]),
+                ignored: real.ignored.clone(),
+            });
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        let stale = collector.sample();
+        assert!(stale.hardware.gpus.is_empty());
+        assert!(stale.processes.iter().all(|p| p.gpu == 0.0));
+        assert!(collector.gpus_enumerated.is_some());
+        let found = collector.hardware.gpu_adapters();
+        assert_eq!(found, real);
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        let after = collector.sample();
+        let ids: std::collections::HashSet<u64> = after
+            .hardware
+            .gpus
+            .iter()
+            .map(|g| g.info.id.parse().unwrap())
+            .collect();
+        assert_eq!(ids, real.listed.keys().copied().collect());
+        assert!(
+            after
+                .processes
+                .iter()
+                .any(|p| p.gpu_dedicated.is_some_and(|bytes| bytes > 0))
+        );
+        let labelled = after
+            .processes
+            .iter()
+            .filter_map(|p| p.gpu_engine.as_deref())
+            .collect::<Vec<_>>();
+        assert!(labelled.iter().all(|label| label.starts_with("GPU ")));
+        assert!(
+            collector
+                .gpu_processes
+                .as_ref()
+                .unwrap()
+                .unknown_adapters()
+                .is_empty()
+        );
+        println!("re-found {ids:x?}; engines {labelled:?}");
+    }
+
+    struct FakeSystem {
+        logical: u32,
+        sessions: Vec<LogonSession>,
+        compression: Option<CompressionStore>,
+    }
+
+    impl SystemSource for FakeSystem {
+        fn sample(&mut self) -> SystemStats {
+            SystemStats {
+                cpu: 12.5,
+                mem_total: 16_000,
+                ..Default::default()
+            }
+        }
+        fn logical_cpus(&self) -> u32 {
+            self.logical
+        }
+        fn precise_idle_fraction(&self) -> Option<f64> {
+            Some(0.25)
+        }
+        fn compression_store(&self) -> Option<CompressionStore> {
+            self.compression
+        }
+        fn sessions(&mut self) -> Vec<LogonSession> {
+            self.sessions.clone()
+        }
+    }
+
+    struct FakeProcesses {
+        started: Option<Instant>,
+        extra: crate::ExtraCounters,
+        rows: Vec<ProcessRow>,
+        windows: Vec<TaskbarWindow>,
+        first_seen: Instant,
+        /// By PID, the instance listed before the sample and whether it is
+        /// held open.
+        instances: HashMap<u32, (ProcessBirthMs, bool)>,
+        /// `prefetch` starts a query, as the tracker's does; otherwise `rows`
+        /// stand for the reply to the query that started at `started`.
+        queries: bool,
+    }
+
+    impl ProcessSource for FakeProcesses {
+        fn sample_started(&self) -> Option<Instant> {
+            self.started
+        }
+        fn set_extra_counters(&mut self, rows: crate::ExtraCounters) {
+            self.extra = rows;
+        }
+        fn prefetch(&mut self, _logical_cpus: u32) {
+            if self.queries {
+                self.started = Some(Instant::now());
+            }
+        }
+        fn sample(&mut self, _logical: u32, _idle: Option<f64>) -> Vec<ProcessRow> {
+            self.rows.clone()
+        }
+        fn cycle_usage(&self) -> Option<&CycleUsage> {
+            None
+        }
+        fn taskbar_windows(&self) -> Vec<TaskbarWindow> {
+            self.windows.clone()
+        }
+        fn instance(&self, pid: u32) -> Option<(NtBirthTicks, bool, Instant)> {
+            let &(birth, held) = self.instances.get(&pid)?;
+            Some((
+                NtBirthTicks(116_444_736_000_000_000 + birth.raw() * 10_000),
+                held,
+                self.first_seen,
+            ))
+        }
+    }
+
+    struct FakeGpu {
+        started: Option<Instant>,
+        usage: HashMap<u32, ProcessGpu>,
+        unknown: HashSet<u64>,
+        adapters: Option<GpuAdapters>,
+    }
+
+    impl GpuSource for FakeGpu {
+        fn reading_started(&self) -> Option<Instant> {
+            self.started
+        }
+        fn sample(&mut self) -> HashMap<u32, ProcessGpu> {
+            self.usage.clone()
+        }
+        fn memory_available(&self) -> [bool; 2] {
+            [true, false]
+        }
+        fn unknown_adapters(&self) -> &HashSet<u64> {
+            &self.unknown
+        }
+        fn set_adapters(&mut self, adapters: GpuAdapters) {
+            self.adapters = Some(adapters);
+            self.unknown.clear();
+        }
+    }
+
+    struct FakeHardware {
+        busy_seen: Vec<Vec<u64>>,
+        refreshed: Vec<HashSet<u64>>,
+        adapters: GpuAdapters,
+        gpu_info: Arc<crate::hardware::GpuInfo>,
+    }
+
+    impl HardwareSource for FakeHardware {
+        fn sample(&mut self, busy_gpus: &[u64]) -> Hardware {
+            self.busy_seen.push(busy_gpus.to_vec());
+            Hardware {
+                gpus: vec![crate::hardware::GpuStats {
+                    info: self.gpu_info.clone(),
+                    engines: vec![0.0],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }
+        }
+        fn gpu_node_engine(&self, luid: u64, node: u32) -> Option<usize> {
+            (luid == 42 && node == 0).then_some(0)
+        }
+        fn refresh_gpus(&mut self, unknown: &HashSet<u64>) {
+            self.refreshed.push(unknown.clone());
+        }
+        fn gpu_adapters(&self) -> GpuAdapters {
+            self.adapters.clone()
+        }
+    }
+
+    fn fake_collector(
+        started: Instant,
+    ) -> CollectorWith<FakeSystem, FakeProcesses, FakeGpu, FakeHardware> {
+        use crate::gpu_process::{GpuMemoryLayout, ProcessGpuEngine};
+        use crate::hardware::GpuInfo;
+        let gpu_info = Arc::new(GpuInfo {
+            id: "42".into(),
+            name: "Fake GPU".into(),
+            engines: vec!["3D".into()],
+            ..Default::default()
+        });
+        let system = FakeSystem {
+            logical: 8,
+            sessions: vec![LogonSession {
+                id: 1,
+                user: "Contoso\\Alice".into(),
+                ..Default::default()
+            }],
+            compression: Some(CompressionStore {
+                pid: 100,
+                working_set: 2048,
+                data: 4096,
+                compressed: 2048,
+            }),
+        };
+        let processes = FakeProcesses {
+            started: Some(started),
+            extra: crate::ExtraCounters::Off,
+            rows: vec![
+                ProcessRow {
+                    pid: 100,
+                    name: "app.exe".into(),
+                    working_set: 2048,
+                    ..Default::default()
+                },
+                ProcessRow {
+                    pid: 200,
+                    name: "bg.exe".into(),
+                    ..Default::default()
+                },
+            ],
+            windows: vec![
+                TaskbarWindow {
+                    pid: 100,
+                    handle: 0x1001,
+                    title: "Documents".into(),
+                    hung_since: None,
+                },
+                TaskbarWindow {
+                    pid: 100,
+                    handle: 0x1002,
+                    title: "Downloads".into(),
+                    hung_since: None,
+                },
+            ],
+            first_seen: started,
+            instances: HashMap::from([(100, (ProcessBirthMs::KERNEL_BOOT, false))]),
+            queries: true,
+        };
+        let gpu = FakeGpu {
+            started: None,
+            usage: HashMap::from([(
+                100,
+                ProcessGpu {
+                    util: 37.5,
+                    dedicated: Some(128 * 1024),
+                    shared: None,
+                    engine: Some((42, "3D".into())),
+                    engines: vec![ProcessGpuEngine {
+                        luid: 42,
+                        physical: 0,
+                        node: 0,
+                        name: "3D".into(),
+                        util: 37.5,
+                    }],
+                },
+            )]),
+            unknown: HashSet::from([99]),
+            adapters: None,
+        };
+        let hardware = FakeHardware {
+            busy_seen: Vec::new(),
+            refreshed: Vec::new(),
+            adapters: GpuAdapters {
+                listed: HashMap::from([(42, GpuMemoryLayout::Discrete)]),
+                ignored: HashSet::new(),
+            },
+            gpu_info,
+        };
+        CollectorWith::with_sources(system, processes, hardware, Some(gpu))
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn first_snapshot_keeps_the_network_column_only_when_elevated() {
+        for elevated in [false, true] {
+            let mut collector = fake_collector(Instant::now());
+            collector
+                .network
+                .defer("test", elevated, |_| panic!("started too early"));
+            let first = collector.sample();
+            assert_eq!(first.local_network, LocalNetworkState::Starting);
+            assert_eq!(first.process_network, elevated);
+            assert!(
+                first
+                    .processes
+                    .iter()
+                    .all(|p| (p.net_sent, p.net_received) == (0, 0))
+            );
+        }
+    }
+
+    #[test]
+    fn collector_with_fake_sources_routes_gpu_labels_app_windows_and_reenumeration() {
+        let started = Instant::now();
+        let mut collector = fake_collector(started);
+        assert_eq!(collector.process_sample_started(), Some(started));
+        collector.set_extra_counters(crate::ExtraCounters::All);
+        assert_eq!(collector.processes.extra, crate::ExtraCounters::All);
+
+        let snap = collector.sample();
+        assert_eq!(snap.seq, 1);
+        assert_eq!(snap.sessions.len(), 1);
+        assert_eq!(
+            snap.system.memory_compression,
+            Some(crate::system::MemoryCompression {
+                resident: 2048,
+                stored: 4096,
+            })
+        );
+        assert_eq!(collector.hardware.busy_seen, vec![vec![42]]);
+        assert_eq!(collector.hardware.refreshed, vec![HashSet::from([99])]);
+        assert!(collector.gpu_processes.as_ref().unwrap().unknown.is_empty());
+
+        let app = snap.processes.iter().find(|p| p.pid == 100).unwrap();
+        let bg = snap.processes.iter().find(|p| p.pid == 200).unwrap();
+        assert!(app.app_window);
+        assert!(!bg.app_window);
+        assert_eq!(
+            snap.windows,
+            vec![
+                TaskbarWindow {
+                    pid: 100,
+                    handle: 0x1001,
+                    title: "Documents".into(),
+                    hung_since: None,
+                },
+                TaskbarWindow {
+                    pid: 100,
+                    handle: 0x1002,
+                    title: "Downloads".into(),
+                    hung_since: None,
+                },
+            ]
+        );
+        assert_eq!(app.gpu_engine.as_deref(), Some("GPU 0 - 3D"));
+        assert_eq!(app.gpu_dedicated, Some(128 * 1024));
+        assert_eq!(bg.gpu_dedicated, Some(0));
+        assert_eq!(bg.gpu_shared, None);
+        assert_eq!(snap.hardware.gpus[0].util, 37.5);
+        assert_eq!(snap.hardware.gpus[0].engines, vec![37.5]);
+    }
+
+    type FakeCollector = CollectorWith<FakeSystem, FakeProcesses, FakeGpu, FakeHardware>;
+
+    fn gpu_reading(util: f32) -> ProcessGpu {
+        ProcessGpu {
+            util,
+            dedicated: Some(4096),
+            shared: None,
+            engine: Some((42, "3D".into())),
+            engines: vec![crate::gpu_process::ProcessGpuEngine {
+                luid: 42,
+                physical: 0,
+                node: 0,
+                name: "3D".into(),
+                util,
+            }],
+        }
+    }
+
+    /// A collector whose GPU counters read `usage` with every sample; its
+    /// process query starts with each `prefetch` and lists no rows yet.
+    fn gpu_collector(usage: HashMap<u32, ProcessGpu>) -> FakeCollector {
+        use crate::gpu_process::GpuMemoryLayout;
+        use crate::hardware::GpuInfo;
+        let processes = FakeProcesses {
+            started: None,
+            extra: crate::ExtraCounters::Off,
+            rows: Vec::new(),
+            windows: Vec::new(),
+            first_seen: Instant::now(),
+            instances: HashMap::new(),
+            queries: true,
+        };
+        let gpu = FakeGpu {
+            started: None,
+            usage,
+            unknown: HashSet::new(),
+            adapters: None,
+        };
+        let hardware = FakeHardware {
+            busy_seen: Vec::new(),
+            refreshed: Vec::new(),
+            adapters: GpuAdapters {
+                listed: HashMap::from([(42, GpuMemoryLayout::Discrete)]),
+                ignored: HashSet::new(),
+            },
+            gpu_info: Arc::new(GpuInfo {
+                id: "42".into(),
+                engines: vec!["3D".into()],
+                ..Default::default()
+            }),
+        };
+        let system = FakeSystem {
+            logical: 8,
+            sessions: Vec::new(),
+            compression: None,
+        };
+        CollectorWith::with_sources(system, processes, hardware, Some(gpu))
+    }
+
+    fn born(pid: u32, birth: i64) -> ProcessRow {
+        ProcessRow {
+            pid,
+            create_time: ProcessBirthMs(birth),
+            ..Default::default()
+        }
+    }
+
+    /// GPU usage, dedicated memory and engines of the row with `pid`.
+    fn gpu_of(snap: &Snapshot, pid: u32) -> (f32, Option<u64>, usize) {
+        let p = snap.processes.iter().find(|p| p.pid == pid).unwrap();
+        (p.gpu, p.gpu_dedicated, p.gpu_engines.len())
+    }
+
+    const NO_GPU: (f32, Option<u64>, usize) = (0.0, Some(0), 0);
+
+    #[test]
+    fn a_row_with_the_same_displayed_birth_time_skips_the_previous_instances_gpu() {
+        let pid = 100;
+        let birth_ms = 1_700_000_000_000;
+        let mut collector = gpu_collector(HashMap::new());
+        collector
+            .processes
+            .instances
+            .insert(pid, (ProcessBirthMs(birth_ms), false));
+        let (after, _, _) = collector.processes.instance(pid).unwrap();
+        collector
+            .gpu_owners
+            .insert(pid, (NtBirthTicks(after.0 + 1), false));
+        let mut rows = [born(pid, birth_ms)];
+        collector.attach_gpu_usage(
+            HashMap::from([(pid, gpu_reading(20.0))]),
+            [true, false],
+            true,
+            &mut rows,
+            &mut Hardware::default(),
+        );
+        assert_eq!(rows[0].gpu_dedicated, Some(0));
+        assert_eq!(rows[0].gpu, 0.0);
+    }
+
+    #[test]
+    fn a_reused_pid_passes_no_gpu_reading_between_its_instances() {
+        // Births as the wall clock gave them: B is the later process, yet
+        // with the clock set back in between, its birth reads earlier.
+        let (a, b) = (1_700_000_000_000, 1_699_999_000_000);
+        let earlier = Instant::now();
+        let mut collector = gpu_collector(HashMap::from([(100, gpu_reading(20.0))]));
+        // A had the PID as the counters were read and has exited since: the
+        // snapshot started after the read lists B with it.
+        collector.processes.instances = HashMap::from([(100, (ProcessBirthMs(a), false))]);
+        collector.processes.rows = vec![born(100, b)];
+        let snap = collector.sample();
+        assert_eq!(gpu_of(&snap, 100), NO_GPU);
+        // The adapter still counts the work read.
+        assert_eq!(snap.hardware.gpus[0].util, 20.0);
+
+        // A was listed with the PID before the read, but B may have had it as
+        // the counters were read. Nothing listed after the read shows A
+        // still had it: its row is reused from an earlier sample...
+        collector.processes.rows = vec![ProcessRow {
+            sample_reused: true,
+            ..born(100, a)
+        }];
+        assert_eq!(gpu_of(&collector.sample(), 100), NO_GPU);
+        // ...or comes from a late reply to a query started before the read.
+        collector.processes.queries = false;
+        collector.processes.started = Some(earlier);
+        collector.processes.rows = vec![born(100, a)];
+        assert_eq!(gpu_of(&collector.sample(), 100), NO_GPU);
+        // Held open from before the read until after it, the PID stayed A's.
+        collector.processes.instances = HashMap::from([(100, (ProcessBirthMs(a), true))]);
+        assert_eq!(gpu_of(&collector.sample(), 100), (20.0, Some(4096), 1));
+    }
+
+    #[test]
+    fn cached_gpu_readings_cannot_follow_a_pid_to_a_newly_observed_instance() {
+        let mut collector = gpu_collector(HashMap::from([(100, gpu_reading(20.0))]));
+        let birth = 1_700_000_000_000;
+        collector.processes.instances = HashMap::from([(100, (ProcessBirthMs(birth), true))]);
+        collector.processes.rows = vec![born(100, birth)];
+        let first_seen = collector.processes.first_seen;
+        collector.gpu_processes.as_mut().unwrap().started =
+            Some(first_seen - Duration::from_millis(100));
+        for _ in 0..2 {
+            let snap = collector.sample();
+            assert_eq!(gpu_of(&snap, 100), NO_GPU);
+            assert_eq!(snap.hardware.gpus[0].util, 20.0);
+        }
+        collector.gpu_processes.as_mut().unwrap().started = Some(first_seen);
+        assert_eq!(gpu_of(&collector.sample(), 100), (20.0, Some(4096), 1));
+    }
+
+    #[test]
+    fn a_confirmed_instance_keeps_its_gpu_readings_after_the_clock_is_set_back() {
+        // Started minutes after the time the clock now shows.
+        let ahead = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64
+            + 5 * 60_000;
+        let mut collector = gpu_collector(HashMap::from([
+            (100, gpu_reading(10.0)),
+            (200, gpu_reading(30.0)),
+        ]));
+        // Both listed before every read and again after it; 200 also held.
+        collector.processes.instances = HashMap::from([
+            (100, (ProcessBirthMs(ahead), false)),
+            (200, (ProcessBirthMs(ahead + 1), true)),
+        ]);
+        collector.processes.rows = vec![born(100, ahead), born(200, ahead + 1)];
+        for _ in 0..3 {
+            let snap = collector.sample();
+            assert_eq!(gpu_of(&snap, 100), (10.0, Some(4096), 1));
+            assert_eq!(gpu_of(&snap, 200), (30.0, Some(4096), 1));
+        }
+    }
+
+    #[test]
+    fn gpu_readings_skip_a_row_not_listed_with_its_pid_before_the_read() {
+        let past = 1_700_000_000_000;
+        let mut collector = gpu_collector(HashMap::from([
+            (100, gpu_reading(10.0)),
+            (200, gpu_reading(20.0)),
+            (300, gpu_reading(30.0)),
+        ]));
+        collector.processes.instances = HashMap::from([
+            (100, (ProcessBirthMs(past), false)),
+            (300, (ProcessBirthMs(past), false)),
+        ]);
+        collector.processes.rows = vec![
+            born(100, past),
+            // First listed after the read.
+            born(200, past),
+            // Listed with a birth not known yet.
+            born(300, ProcessBirthMs::PENDING.raw()),
+        ];
+        let snap = collector.sample();
+        assert_eq!(gpu_of(&snap, 100), (10.0, Some(4096), 1));
+        assert_eq!(gpu_of(&snap, 200), NO_GPU);
+        assert_eq!(gpu_of(&snap, 300), NO_GPU);
+        // The adapter still counts all the work read.
+        assert_eq!(snap.hardware.gpus[0].util, 60.0);
+    }
+}
+
+#[cfg(test)]
+mod acl_tests {
+    use super::Snapshot;
+    use crate::connections::Connection;
+    use crate::process::ProcessRow;
+    use crate::services::ServiceInfo;
+    use crate::startup::StartupItem;
+    use serde_json::Value;
+
+    #[test]
+    fn network_state_is_optional_and_independent_of_service_readings() {
+        use super::LocalNetworkState;
+        let mut snap: Snapshot = serde_json::from_str("{}").unwrap();
+        assert_eq!(snap.local_network, LocalNetworkState::Unknown);
+        snap.local_network = LocalNetworkState::ProviderLimit;
+        snap.process_network = true;
+        let live: Snapshot = serde_json::from_value(serde_json::to_value(snap).unwrap()).unwrap();
+        assert!(live.process_network);
+        assert_eq!(live.local_network, LocalNetworkState::ProviderLimit);
+    }
+
+    #[test]
+    fn desktop_fixture_deserializes_cleanly_with_extra_none() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tools/window-probe/fixtures/desktop.json");
+        let text = std::fs::read_to_string(path).expect("read desktop.json");
+        let root: Value = serde_json::from_str(&text).expect("parse desktop.json");
+        let snapshot: Snapshot =
+            serde_json::from_value(root["snapshot"].clone()).expect("deserialize snapshot");
+        assert!(!snapshot.processes.is_empty());
+        assert!(snapshot.processes[0].extra.is_none());
+        assert!(!snapshot.hardware.gpus.is_empty());
+        assert!(!snapshot.hardware.disks.is_empty());
+        assert!(!snapshot.hardware.nics.is_empty());
+        assert!(!snapshot.hardware.batteries.is_empty());
+        assert!(!snapshot.sessions.is_empty());
+        if let Some(snapshots) = root["snapshots"].as_array() {
+            for (index, raw) in snapshots.iter().enumerate() {
+                let s: Snapshot = serde_json::from_value(raw.clone())
+                    .unwrap_or_else(|e| panic!("deserialize snapshots[{index}]: {e}"));
+                assert!(!s.processes.is_empty());
+            }
+        }
+
+        let services: Vec<ServiceInfo> =
+            serde_json::from_value(root["services"].clone()).expect("deserialize services");
+        assert!(!services.is_empty());
+        let startup: Vec<StartupItem> =
+            serde_json::from_value(root["startup"].clone()).expect("deserialize startup");
+        assert!(!startup.is_empty());
+        let connections: Vec<Connection> =
+            serde_json::from_value(root["connections"].clone()).expect("deserialize connections");
+        assert!(!connections.is_empty());
+    }
+
+    #[test]
+    fn process_row_extra_stays_none_unless_an_extra_field_is_present() {
+        let minimal: ProcessRow =
+            serde_json::from_str(r#"{"pid": 1, "name": "test.exe"}"#).unwrap();
+        assert!(minimal.extra.is_none());
+
+        let null_extra: ProcessRow =
+            serde_json::from_str(r#"{"pid": 1, "name": "test.exe", "runtime": null}"#).unwrap();
+        assert!(null_extra.extra.is_none());
+
+        let with_extra: ProcessRow =
+            serde_json::from_str(r#"{"pid": 1, "name": "test.exe", "runtime": 1234}"#).unwrap();
+        let extra = with_extra.extra.expect("extra should be Some");
+        assert_eq!(extra.runtime, Some(1234));
+        assert_eq!(extra.peak_threads, 0);
+    }
+}

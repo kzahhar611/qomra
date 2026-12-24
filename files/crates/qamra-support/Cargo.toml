@@ -1,0 +1,13 @@
+[package]
+name = "qamra-support"
+description = "Requests to Qomra's makers: what is written, what is sent, and what the server's answer means."
+version.workspace = true
+edition.workspace = true
+license = "AGPL-3.0-or-later"
+publish.workspace = true
+
+[dependencies]
+serde_json.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows.workspace = true
