@@ -72,6 +72,8 @@ try {
   $env:QAMRA_SETUP = '0'
   Check 'the step registers every folder verb' (Until 30 { Whole })
   Check 'the step puts the task manager in place of Windows''' (Until 90 { (Service) -and (Get-ItemProperty $ifeo -ErrorAction SilentlyContinue).Debugger }); Shot 'defaults-applied'
+  # (its last act is to close every task manager that is open, which would end the next command here)
+  Check 'the step comes to its end' (Until 60 { -not @(Mine | Where-Object Name -eq 'argus').Count }); Start-Sleep 2; Shot 'defaults-finished'
   Check 'the program that applied it still runs' (-not $p.HasExited)
   $code = Run "$app\argus.exe" '--qomra-setup +admin +autostart'
   Check "administrator and start with Windows are on too (answer $code)" ($code -eq (256 + 1 + 4 + 8))
