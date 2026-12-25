@@ -125,13 +125,21 @@ pub fn starts_with_windows_as(name: &str) -> bool {
 /// the later start only greets the running app and opens nothing, so the Run value costs one short process and keeps the app
 /// starting if the task cannot be made or is removed.
 pub fn set_start_with_windows(exe: &Path, on: bool) -> windows::core::Result<()> {
+    let what = if on { "written" } else { "removed" };
+    log::info!(target: rf_core::steps::TARGET, "start with Windows: the Run value is about to be {what}");
     let run = set_start_with_windows_as(RUN_VALUE, exe, &["--background"], on);
+    log::info!(target: rf_core::steps::TARGET, "start with Windows: the Run value was {what} ({})", if run.is_ok() { "done" } else { "failed" });
+    if on {
+        rf_core::steps::apart();
+    }
+    log::info!(target: rf_core::steps::TARGET, "start with Windows: the sign-in task is about to be {what}");
     // The task is dealt with even when the Run value could not be written or removed: with "off" and an early return here the task
     // stayed, and nothing in Settings or in Task Manager's Startup apps shows a task, so the app kept starting at sign-in with every
     // switch off (issue 3279).
     if let Err(e) = set_sign_in_task(exe, on) {
         log::warn!("start with Windows: the sign-in task could not be {}: {e}", if on { "made" } else { "removed" });
     }
+    log::info!(target: rf_core::steps::TARGET, "start with Windows: the sign-in task is dealt with");
     run
 }
 

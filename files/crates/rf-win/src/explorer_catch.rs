@@ -119,6 +119,9 @@ unsafe extern "system" fn on_show(_: HWINEVENTHOOK, _: u32, hwnd: HWND, id_objec
     // Out of sight at once, while it is read (issue 781: it was seen for about 750 ms before it closed). Made fully see-through,
     // not hidden: a hidden window gives the foreground away, and one that turns out not to be ours (Control Panel) came back
     // behind the window in front, after a flash (issues 4556 and 2864). Hidden only when it cannot be made see-through.
+    if rf_core::steps::DIAGNOSTIC {
+        log::info!(target: rf_core::steps::TARGET, "folders: an Explorer window came, about to put it out of sight");
+    }
     let veil = veil(hwnd);
     VEILED.with(|v| v.borrow_mut().push((key, veil)));
     WAITING.with(|w| w.borrow_mut().push((key, Instant::now())));
@@ -166,6 +169,7 @@ fn give_back(key: isize) {
 
 fn run() {
     let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    log::info!(target: rf_core::steps::TARGET, "folders: about to listen for Explorer's windows");
     let hook = unsafe {
         SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, None, Some(on_show), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS)
     };
@@ -173,6 +177,7 @@ fn run() {
         log::warn!("explorer catch: the window hook could not be set");
         return;
     }
+    log::info!(target: rf_core::steps::TARGET, "folders: listening for Explorer's windows");
     // a look at the waiting windows five times a second
     let timer = unsafe { SetTimer(None, 0, 200, None) };
     let mut msg = MSG::default();
@@ -204,6 +209,9 @@ fn look_at_waiting() {
         let done = match crate::look::target::explorer_place_now(key) {
             ExplorerPlace::Folder(c) => {
                 VEILED.with(|v| v.borrow_mut().retain(|(k, _)| *k != key));
+                if rf_core::steps::DIAGNOSTIC {
+                    log::info!(target: rf_core::steps::TARGET, "folders: about to close that Explorer window");
+                }
                 let _ = unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };
                 log::info!("explorer catch: took over {:?}", c.folder);
                 if let Ok(h) = HANDLER.lock()

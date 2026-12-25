@@ -12,6 +12,7 @@ use gpui_kit::*;
 use qamra_assistant::provider::{Provider, Way};
 use rf_core::qamra::setup::{Flow, Looked, Mark, Part, Parts, Said, Step, Verdict, opens};
 use rf_core::qamra::{Page, setup, tr};
+use rf_core::steps;
 
 use super::cleaning::parts::{Look, badge, button, check, sub, title, words};
 use super::{assistant, look, window as tool_window};
@@ -289,7 +290,7 @@ impl SetupView {
                 .await;
             let _ = this.update(cx, |v: &mut SetupView, cx| {
                 v.defaults.now = now;
-                v.defaults.wanted = Some(setup::offered(first_time, now));
+                v.defaults.wanted = Some(setup::offered(first_time && !steps::DIAGNOSTIC, now));
                 cx.notify();
             });
         })
@@ -323,6 +324,7 @@ impl SetupView {
                 })
                 .await;
             for (part, on) in todo.iter().copied().filter(|(p, _)| !p.asks()) {
+                log::info!(target: steps::TARGET, "setup: {part:?} is about to be turned {}", if on { "on" } else { "off" });
                 let is = match part {
                     Part::Autostart => cx.background_executor().spawn(async move { start_with_windows(on) }).await,
                     _ => on,
@@ -340,6 +342,10 @@ impl SetupView {
                     v.settle(part, is, Fate::Failed);
                     cx.notify();
                 });
+                log::info!(target: steps::TARGET, "setup: {part:?} was dealt with");
+                if steps::DIAGNOSTIC {
+                    cx.background_executor().timer(steps::APART).await;
+                }
             }
             let words = setup::arguments(&todo);
             if !words.is_empty() {

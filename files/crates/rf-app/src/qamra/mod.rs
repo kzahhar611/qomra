@@ -4,6 +4,7 @@ pub(crate) mod about;
 mod apps;
 mod assistant;
 mod cleaning;
+pub mod diagnostic;
 mod editor;
 pub(crate) mod feedback;
 mod look;

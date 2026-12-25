@@ -9,6 +9,7 @@ pub mod format;
 pub mod history;
 pub mod qamra;
 pub mod qamra_query;
+pub mod steps;
 pub mod hotkey;
 pub mod media_duration;
 pub mod tr;
