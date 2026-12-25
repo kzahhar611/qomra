@@ -322,8 +322,6 @@ pub(crate) fn install_panic_log() {
     }));
 }
 
-/// Whether rustyfiles is registered as the default file manager (HKCU).
-pub static DEFAULT_FM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// rustyfiles answers other apps' Open/Save dialogs (registry state, read off the UI thread).
 pub static FILE_DIALOGS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -624,6 +622,32 @@ fn open_main_window_in_front_with_start(
     Some(outcome)
 }
 
+/// Whether this copy may change what is registered in Windows: not a test copy, nor a portable one beside the installed one.
+fn registry_is_ours() -> bool {
+    let portable_beside_installed = rf_win::portable::data_dir().is_some()
+        && std::env::var_os("LOCALAPPDATA").is_some_and(|d| std::path::Path::new(&d).join(r"Programs\Qomra\rustyfiles.exe").is_file());
+    std::env::var_os("RUSTYFILES_CONFIG_DIR").is_none() && !portable_beside_installed
+}
+
+/// Up to 1.0.0-beta.3 folders were opened here through a registration in Windows. One that is still there is taken back, and whoever
+/// had it keeps folders opening here, the way it is done now.
+fn retire_folder_registration(cx: &mut App) {
+    if !registry_is_ours() {
+        return;
+    }
+    let was = cx.background_spawn(async {
+        let me = std::env::current_exe().map(|e| rf_win::package::launch_path(&e)).unwrap_or_default();
+        me.exists() && rf_win::default_fm::retire(&me.display().to_string(), rf_win::default_fm::CLASSES)
+    });
+    cx.spawn(async move |cx| {
+        if was.await {
+            log::warn!("folders: an older version's registration was removed; Explorer's windows are caught instead");
+            let _ = cx.update(|cx| settings::update(cx, |s| s.catch_explorer_windows = true));
+        }
+    })
+    .detach();
+}
+
 /// Starts main-process background services (Explorer window catch, Win+E keylayer, state pipe, Dock, organizer, Ferry)
 /// once for the primary single-instance process. Idempotent: safe to call both at startup and when a `--pick` /
 /// `--quick-search` primary process later opens a main window or stays in the notification area.
@@ -633,6 +657,11 @@ pub(crate) fn activate_main_services(cx: &mut App) {
     }
     let s = cx.global::<settings::Settings>().clone();
     log::info!("main services activated (catch_explorer_windows={})", s.catch_explorer_windows);
+    retire_folder_registration(cx);
+    // the Dock and its guard were ended together, and the Dock is off now: nobody else shows Windows' taskbar again
+    if !s.dock_enabled {
+        installer::taskbar_left_hidden();
+    }
     background::sync_explorer_catch(s.catch_explorer_windows);
     if std::env::var_os("RUSTYFILES_CONFIG_DIR").is_none() || std::env::var_os("RUSTYFILES_STATE_API").is_some() {
         state_api::apply(s.state_api, cx);
@@ -1489,28 +1518,12 @@ pub fn main() {
     // The dock is a side process that only reads: it neither re-points the registrations nor cleans the main app's temp copies.
     // (nor from the switcher preview, a try-out of one window: it re-points nothing in the registry, config directory or not)
     // (nor from a portable copy while the installed one is there: those registrations are the installed copy's, discussion 1208)
-    let portable_beside_installed = rf_win::portable::data_dir().is_some()
-        && std::env::var_os("LOCALAPPDATA").is_some_and(|d| std::path::Path::new(&d).join(r"Programs\Qomra\rustyfiles.exe").is_file());
-    let registers = pick.is_none() && !dock && !switcher_preview && std::env::var_os("RUSTYFILES_CONFIG_DIR").is_none() && !portable_beside_installed;
+    let registers = pick.is_none() && !dock && !switcher_preview && registry_is_ours();
     let _ = std::thread::Builder::new().name("rf-start-checks".into()).spawn(move || {
         // copies opened/copied out of archives days ago, and drops from archivers a transfer never finished with
         if !dock {
             crate::archive_view::clean_temp();
             crate::workspace::sweep_old_drops(&std::env::temp_dir());
-        }
-        // default file manager whose registered exe vanished (moved / rebuilt elsewhere):
-        // re-point it here, or Windows can't open any folder. One that something else undid stays undone. Not from test instances.
-        if registers {
-            if let Ok(me) = std::env::current_exe().map(|e| rf_win::package::launch_path(&e)) {
-                match rf_win::default_fm::heal(&me.display().to_string(), rf_win::default_fm::CLASSES) {
-                    rf_win::default_fm::Healed::Pointed => log::warn!("default file manager: its program had moved, registered {}", me.display()),
-                    rf_win::default_fm::Healed::Withdrew => log::warn!("default file manager: something else changed the registration, the rest of it was removed"),
-                    rf_win::default_fm::Healed::Nothing => {}
-                }
-                if rf_win::default_fm::add_archives(&me.display().to_string(), rf_win::default_fm::CLASSES) {
-                    log::warn!("default file manager: archive registration updated");
-                }
-            }
         }
         // Open/Save dialogs: a registration of another build is pointed at this one's copy, one whose DLL is gone is removed
         // (not from tests)
@@ -1522,10 +1535,6 @@ pub fn main() {
             }
         }
         FILE_DIALOGS.store(rf_win::dialog_reg::is_enabled(rf_win::dialog_reg::CLASSES), std::sync::atomic::Ordering::Relaxed);
-        DEFAULT_FM.store(
-            rf_win::default_fm::is_enabled(rf_win::default_fm::CLASSES),
-            std::sync::atomic::Ordering::Relaxed,
-        );
         // the switch for the jobs that need administrator rights shows whether the helper's task is there
         crate::admin_helper::refresh_state();
         // Store edition: while something here would outlive an uninstall (which runs none of our code), the launcher outside the

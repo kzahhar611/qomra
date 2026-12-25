@@ -1,5 +1,6 @@
-# Applies the "Defaults" step of the setup on the build machine as a person does it, then undoes a part of it as an antivirus did on
-# 2026-12-25, and removes Qomra: nothing may be written again by itself, and nothing may be left.
+# Applies the "Defaults" step of the setup on the build machine as a person does it: folders, Win+E and Ctrl+Shift+Esc open in Qomra
+# with nothing registered in Windows for it. What an older version registered, whole or half undone by an antivirus, is taken back,
+# and an uninstall leaves nothing.
 # What it does not cover: an antivirus itself, Windows' administrator question (the build machine has none), and the sensor driver.
 param([string]$Setup, [string]$Shots)
 $ErrorActionPreference = 'Stop'
@@ -12,6 +13,14 @@ public static class U {
   [DllImport("user32.dll")] static extern bool SetCursorPos(int x, int y);
   [DllImport("user32.dll")] static extern void mouse_event(uint f, uint x, uint y, uint d, UIntPtr e);
   [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int n);
+  [DllImport("user32.dll")] static extern void keybd_event(byte k, byte s, uint f, UIntPtr e);
+  [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+  [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint p);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr FindWindowEx(IntPtr p, IntPtr a, string c, string n);
+  public static void Keys(params byte[] k) { foreach (var b in k) { keybd_event(b, 0, 0, UIntPtr.Zero); System.Threading.Thread.Sleep(60); }
+    for (int i = k.Length - 1; i >= 0; i--) { keybd_event(k[i], 0, 2, UIntPtr.Zero); System.Threading.Thread.Sleep(60); } }
+  public static uint Front() { uint p; GetWindowThreadProcessId(GetForegroundWindow(), out p); return p; }
+  public static int Explorers() { int n = 0; IntPtr h = IntPtr.Zero; while ((h = FindWindowEx(IntPtr.Zero, h, "CabinetWClass", null)) != IntPtr.Zero) n++; return n; }
   public static void Click(int x, int y) { SetCursorPos(x, y); System.Threading.Thread.Sleep(300); mouse_event(2,0,0,0,UIntPtr.Zero); System.Threading.Thread.Sleep(60); mouse_event(4,0,0,0,UIntPtr.Zero); }
 }
 "@
@@ -28,7 +37,10 @@ $ifeo = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution
 function Mine { @(Get-Process | Where-Object { $_.Path -and $_.Path.StartsWith("$app\", 'OrdinalIgnoreCase') }) }
 function Command($key) { [string](Get-ItemProperty $key -ErrorAction SilentlyContinue).'(default)' }
 function Ours($key) { (Command $key).StartsWith($us, 'OrdinalIgnoreCase') }
-function Whole { foreach ($k in @($open) + $others) { if (-not (Ours $k)) { return $false } }; $true }
+function None { foreach ($k in @($open) + $others) { if (Ours $k) { return $false } }; -not (Test-Path "$c\Folder\shell\open") }
+$settings = "$env:APPDATA\Qomra\settings.toml"
+function On($name) { [bool](Select-String -Path $settings -Pattern "^$name = true" -Quiet) }
+function Said($log, $what) { [bool](Select-String -Path "$Shots\$log.log" -SimpleMatch $what -Quiet -ErrorAction SilentlyContinue) }
 function Service { [bool](Get-Service QomraPrivileged -ErrorAction SilentlyContinue) }
 function Files { foreach ($f in 'rustyfiles.exe', 'rustyfiles-shellguard.exe', 'argus.exe') { if (-not (Test-Path "$app\$f")) { return $false } }; $true }
 # every key and value of the user's classes and of Windows' lists that still names Qomra
@@ -43,13 +55,10 @@ function Clean($how) { $left = @(Left); $left | ForEach-Object { "  left: $_" };
   Check "$how`: Windows' own folder command is not covered" (-not (Test-Path "$c\Folder\shell\open")) }
 function Start-Qomra($log) { Start-Process "$app\rustyfiles.exe" -ArgumentList "`"$env:TEMP`"" -PassThru -RedirectStandardError "$Shots\$log.log" }
 function Stop-Qomra { Mine | Stop-Process -Force -ErrorAction SilentlyContinue; Start-Sleep 2 }
-# what the antivirus left: Explorer's command in the first verb, the others as we wrote them
-function Undo-Part {
-  New-Item -Force $open | Out-Null
-  New-ItemProperty $open -Name '(default)' -Value '%SystemRoot%\Explorer.exe' -PropertyType ExpandString -Force | Out-Null
-  New-ItemProperty $open -Name 'DelegateExecute' -Value '' -Force | Out-Null
-  foreach ($k in $others) { New-Item -Force $k | Out-Null; Set-ItemProperty $k '(default)' "$us `"%1`"" }
-}
+# what beta.3 registered
+function Register-Old { foreach ($k in @($open) + $others) { New-Item -Force $k | Out-Null; Set-ItemProperty $k '(default)' "$us `"%1`""; New-ItemProperty $k -Name 'DelegateExecute' -Value '' -Force | Out-Null } }
+# and what an antivirus left of it: Explorer's command in the first verb, the others as they were
+function Undo-Part { Register-Old; New-ItemProperty $open -Name '(default)' -Value '%SystemRoot%\Explorer.exe' -PropertyType ExpandString -Force | Out-Null }
 # the way on, in either language, in Qomra's windows
 function Next($process) {
   $root = [System.Windows.Automation.AutomationElement]::RootElement
@@ -68,30 +77,44 @@ try {
 
   # the setup window, with "Continue" on every step
   $env:QAMRA_SETUP = '1'; $p = Start-Qomra 'defaults-setup'; Start-Sleep 10; Shot 'defaults-0'
-  for ($i = 1; $i -le 8 -and -not (Ours $open); $i++) { Next $p; Start-Sleep 6; Shot "defaults-$i" }
+  for ($i = 1; $i -le 8 -and -not (On 'catch_explorer_windows'); $i++) { Next $p; Start-Sleep 6; Shot "defaults-$i" }
   $env:QAMRA_SETUP = '0'
-  Check 'the step registers every folder verb' (Until 30 { Whole })
-  Check 'the step puts the task manager in place of Windows''' (Until 90 { (Service) -and (Get-ItemProperty $ifeo -ErrorAction SilentlyContinue).Debugger }); Shot 'defaults-applied'
-  # (its last act is to close every task manager that is open, which would end the next command here)
-  Check 'the step comes to its end' (Until 60 { -not @(Mine | Where-Object Name -eq 'argus').Count }); Start-Sleep 2; Shot 'defaults-finished'
+  Check 'the step turns on folders in Qomra' (Until 30 { On 'catch_explorer_windows' })
+  Check 'the step gives Ctrl+Shift+Esc to Qomra''s task manager' (Until 10 { On 'qomra_task_key' })
+  Check 'the step starts Qomra with Windows' (Until 30 { ([string](Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -ErrorAction SilentlyContinue).Qomra).StartsWith($us, 'OrdinalIgnoreCase') })
+  Start-Sleep 5; Shot 'defaults-applied'
+  Check 'the step registers nothing to open folders' (None)
+  Check 'the step replaces nothing of Windows'' and installs no service' (-not (Service) -and -not (Get-ItemProperty $ifeo -ErrorAction SilentlyContinue).Debugger)
   Check 'the program that applied it still runs' (-not $p.HasExited)
-  $code = Run "$app\argus.exe" '--qomra-setup +admin +autostart'
-  Check "administrator and start with Windows are on too (answer $code)" ($code -eq (256 + 1 + 4 + 8))
 
-  # it opens again, and what was chosen is still so
-  Stop-Qomra; $p = Start-Qomra 'defaults-reopen'; Start-Sleep 40; Shot 'defaults-reopen'
-  Check 'Qomra opens again after the step' (-not $p.HasExited)
-  Check 'its programs are all there' (Files)
-  Check 'a start keeps a whole registration' (Whole)
+  # what was chosen works, also after a new start
+  function Works($log) {
+    $before = [U]::Explorers(); Start-Process explorer.exe -ArgumentList "$env:WINDIR\Web"
+    Check "$log`: a folder opened in Explorer opens in Qomra" (Until 20 { Said $log 'explorer catch: took over' }); Start-Sleep 3; Shot "$log-folder"
+    Check "$log`: and Explorer's window is gone" (Until 10 { [U]::Explorers() -le $before })
+    [U]::Keys(0x5B, 0x45); Check "$log`: Win+E opens Qomra" (Until 15 { Said $log 'win+e: opened a file window' }); Start-Sleep 2; Shot "$log-win-e"
+    Check "$log`: Win+E opens no Explorer window" ([U]::Explorers() -le $before)
+    [U]::Keys(0x11, 0x10, 0x1B); Check "$log`: Ctrl+Shift+Esc opens Qomra's task manager" (Until 20 { @(Mine | Where-Object Name -eq 'argus').Count })
+    Check "$log`: in front" (Until 20 { $f = [U]::Front(); @(Mine | Where-Object { $_.Name -eq 'argus' -and $_.Id -eq $f }).Count }); Shot "$log-tasks"
+    Check "$log`: and not Windows'" (-not (Get-Process Taskmgr -ErrorAction SilentlyContinue))
+  }
+  Works 'defaults-setup'
+  Stop-Qomra; $p = Start-Qomra 'defaults-reopen'; Start-Sleep 20
+  Check 'Qomra opens again after the step' (-not $p.HasExited); Check 'its programs are all there' (Files); Works 'defaults-reopen'
 
-  # a part of it undone from outside: the next start may not write it again
-  Stop-Qomra; Undo-Part; $p = Start-Qomra 'defaults-undone'
-  Check 'undone from outside: the rest is taken away' (Until 60 { -not (@($others | Where-Object { Ours $_ }).Count) })
-  Start-Sleep 30
-  Check 'undone from outside: not written again' (-not (Ours $open) -and -not (Test-Path "$c\Folder\shell\open"))
-  Check 'undone from outside: Qomra runs on' (-not $p.HasExited)
-  Stop-Qomra; $p = Start-Qomra 'defaults-undone-2'; Start-Sleep 40
-  Check 'undone from outside: nor at the start after that' (-not (Ours $open) -and -not (@($others | Where-Object { Ours $_ }).Count)); Stop-Qomra
+  # what an older version left goes at the next start, and whoever had it keeps folders in Qomra
+  foreach ($old in 'whole', 'half undone') {
+    Stop-Qomra; if ($old -eq 'whole') { Register-Old } else { Undo-Part }
+    (Get-Content $settings) -replace '^catch_explorer_windows = true', 'catch_explorer_windows = false' | Set-Content $settings
+    $p = Start-Qomra "defaults-old-$($old -replace ' ', '-')"
+    Check "an older registration, $old`: taken back" (Until 40 { None })
+    Check "an older registration, $old`: folders still open in Qomra" (Until 20 { On 'catch_explorer_windows' })
+    Start-Sleep 20; Check "an older registration, $old`: not written again" ((None) -and -not $p.HasExited)
+  }
+  Stop-Qomra; Register-Old; Check 'an update takes an older registration back by itself' ((Run $Setup '/S') -eq 0 -and (None))
+  # (what Qomra's setup asks the task manager for, and the whole of what older versions set up)
+  $code = Run "$app\argus.exe" '--qomra-setup +taskmgr +admin +autostart'
+  Check "the service, administrator and the task manager's own start are on (answer $code)" ($code -eq (256 + 1 + 4 + 8))
 
   # without the task manager's program its service cannot be removed: the uninstall says so and changes nothing
   Undo-Part; Rename-Item "$app\argus.exe" 'argus.kept'

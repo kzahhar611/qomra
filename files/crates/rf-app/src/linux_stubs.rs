@@ -352,6 +352,7 @@ pub mod installer {
     pub const REPO: &str = "https://github.com/kzahhar611/qomra";
     pub const DONATE: &str = "https://www.buymeacoffee.com/ozerguzel";
     pub fn window_app_id() -> &'static str { APP_ID }
+    pub fn taskbar_left_hidden() {}
 
     pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 

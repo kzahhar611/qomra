@@ -70,6 +70,10 @@ Get-Process | Where-Object { $_.Path -like "$app\*" } | Stop-Process -Force
 Dock 'again'; Mine | Stop-Process -Force; Start-Sleep 2
 "the Dock and its guard killed together: $([T]::Bar()), auto-hide $([T]::AutoHide())"
 Check 'the shortcut that brings the taskbar back ends well' ((Run "$app\rustyfiles-shellguard.exe" '--restore-taskbar') -eq 0); Back 'the shortcut'
+# both ended together, then the Dock is off at the next start: Qomra itself brings the taskbar back
+Dock 'both'; Mine | Stop-Process -Force; Start-Sleep 2; (Get-Content $s) -replace '^dock_enabled = true', 'dock_enabled = false' | Set-Content $s
+Start-Process "$app\rustyfiles.exe" -ArgumentList $env:TEMP -RedirectStandardError "$Shots\install-both-next.log"; Back 'the Dock and its guard killed, next start without a Dock'
+Mine | Stop-Process -Force; Start-Sleep 2; (Get-Content $s) -replace '^dock_enabled = false', 'dock_enabled = true' | Set-Content $s
 Dock 'explorer'; Stop-Process -Name explorer -Force; Start-Sleep 12; if (-not (Get-Process explorer -ErrorAction SilentlyContinue)) { Start-Process explorer; Start-Sleep 8 }
 Mine | Where-Object Name -eq 'rustyfiles' | Stop-Process -Force; Back 'Explorer restarted, then the Dock killed'
 Mine | Stop-Process -Force
@@ -93,6 +97,18 @@ Check 'uninstall: nothing of it runs' ((Mine).Count -eq 0); Check 'uninstall: go
 Check 'uninstall: no shortcuts left' (@(Get-ChildItem "$env:APPDATA\Microsoft\Windows\Start Menu\Programs" -Filter '*.lnk' | Where-Object Name -match 'Qomra|قمرة').Count -eq 0)
 Check 'uninstall: nothing in Run, classes or tasks' (-not (Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run').Qomra -and -not (Test-Path "$c\Qomra.Archive") -and -not (schtasks /Query /FO CSV 2>$null | Select-String 'Qomra start'))
 Check 'uninstall: the settings stay unless asked' (Test-Path $s); Theirs 'uninstall'; Shot 'install-removed'
+# settings that were kept: the welcome comes again with the next install, and stays away after an update
+foreach ($m in 'qamra-setup-seen', 'qamra-setup-defaults') { '' | Set-Content "$data\$m" }
+Run $Setup '/S' | Out-Null; Check 'installed again: the welcome and setup come again' (-not (Test-Path "$data\qamra-setup-seen") -and -not (Test-Path "$data\qamra-setup-defaults"))
+'' | Set-Content "$data\qamra-setup-seen"; Run $Setup '/S' | Out-Null; Check 'an update does not bring them again' (Test-Path "$data\qamra-setup-seen")
+# a program that cannot be closed, as one that runs as administrator: the uninstall stops, and can be tried again
+$j = Hold 300; Until 20 { Receive-Job $j -Keep } | Out-Null
+Check 'uninstall: a program that stays open stops it, and says so' ((Run "$app\uninstall.exe" "/S _?=$app") -eq 2)
+Check 'uninstall: a stopped one can be tried again' ((Test-Path "$app\uninstall.exe") -and (Test-Path $key) -and (Test-Path "$app\rustyfiles.exe")); $j | Remove-Job -Force
+# an antivirus ends and takes away the Dock and its guard: the uninstaller alone brings the taskbar back
+"dock_enabled = true`n" + ((Get-Content $s | Where-Object { $_ -notmatch '^dock_enabled' }) -join "`n") | Set-Content $s
+Dock 'taken'; Mine | Stop-Process -Force; Start-Sleep 2; Remove-Item "$app\rustyfiles.exe", $guard -Force
+Run "$app\uninstall.exe" '/S' | Out-Null; Check 'uninstall without its programs: the folder is gone' (Until 60 { -not (Test-Path $app) }); Back 'uninstall without its programs'
 Run $Setup '/S' | Out-Null; Run "$app\uninstall.exe" '/S /DELETESETTINGS' | Out-Null
 Check 'uninstall with settings: nothing left' (Until 60 { -not (Test-Path $app) -and -not (Test-Path $data) -and -not (Test-Path "$env:APPDATA\app.qomra.taskmanager") })
 Check 'the original''s administrator helper was never started, and is still there' (-not (Test-Path $ran) -and (Get-ScheduledTask "rustyfiles helper $sid" -ErrorAction SilentlyContinue))

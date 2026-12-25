@@ -1,16 +1,23 @@
-//! "Set as default file manager" (Files' Advanced setting), per-user (HKCU only, no admin):
-//! folders and Win+E and the Recycle Bin and This PC open in rustyfiles. Same keys as Files' SetFilesAsDefault.reg. Archives
-//! are offered as an app registration (see `register_app`): the user picks rustyfiles for them
-//! in Windows' Default apps.
+//! What an older Qomra registered to be the default file manager, and how it goes away; and the registration as an app that opens
+//! archives, which the user asks for (`register_app`).
+//!
+//! Up to 1.0.0-beta.3 folders were taken over in the user's classes: `Folder\shell\open` with an empty `DelegateExecute`, and the
+//! classes of Win+E, the Recycle Bin and This PC. That is also how a well known way around Windows' administrator question looks,
+//! Kaspersky ended the program over it (2026-12-25), and a program that is taken away leaves Windows with folders that do not open.
+//! Nothing writes it any more: while Qomra runs it opens the folders of Explorer's new windows itself (`explorer_catch`), and takes
+//! Win+E with the keyboard layer. [`retire`] removes what an older version left.
 //!
 //! The app must hand non-folder arguments (e.g. `::{CLSID}` shell namespaces like Control Panel)
 //! back to explorer.exe — see `rf-app` main.
 
-use windows_registry::{CURRENT_USER, Key};
+use windows_registry::CURRENT_USER;
+#[cfg(test)]
+use windows_registry::Key;
 
 pub use crate::default_fm_undo::*;
 
 
+#[cfg(test)]
 fn set_command(base: &Key, sub: &str, command: &str) -> anyhow::Result<()> {
     let k = base.create(sub)?;
     k.set_string("", command)?;
@@ -18,12 +25,14 @@ fn set_command(base: &Key, sub: &str, command: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
 fn set_shell_class_verb(base: &Key, exe: &str, clsid: &str, shell_name: &str) -> anyhow::Result<()> {
     set_command(base, &format!(r"{clsid}\shell\open\command"), &format!("\"{exe}\" \"{shell_name}\""))
 }
 
-/// Registers `exe` under `classes_root` (normally `CLASSES`; tests pass a scratch key).
-pub fn enable(exe: &str, classes_root: &str) -> anyhow::Result<()> {
+/// What the older versions wrote, for the tests of its removal.
+#[cfg(test)]
+fn enable(exe: &str, classes_root: &str) -> anyhow::Result<()> {
     let base = CURRENT_USER.create(classes_root)?;
     let cmd = format!("\"{exe}\" \"%1\"");
     set_command(&base, r"Folder\shell\open\command", &cmd)?;
@@ -94,17 +103,29 @@ fn app_registered(exe: &str, classes_root: &str) -> bool {
 }
 
 
-/// Brings an older registration up to date. The archive app registration is added and the old
-/// archive verb overrides go. A registration or a verb that is missing was taken away by someone and is not
-/// written again: every version of Qomra writes them all. True when it changed something.
-pub fn add_archives(exe: &str, classes_root: &str) -> bool {
-    if !is_enabled(classes_root) {
-        return false;
+/// Whether the user picked Qomra in Windows' Default apps for one of the archive types.
+fn chosen_for_archives(classes_root: &str) -> bool {
+    let exts = format!(r"{}\Microsoft\Windows\CurrentVersion\Explorer\FileExts", software_root(classes_root));
+    ARCHIVE_EXTS.iter().any(|e| CURRENT_USER.open(format!(r"{exts}\{e}\UserChoice")).and_then(|k| k.get_string("ProgId")).is_ok_and(|p| p == PROGID))
+}
+
+/// Removes what an older version registered to open folders; what is there may be only a part of it. True when there was some: the
+/// user had chosen that folders open here. The registration for archives came with it, and stays only where the user picked Qomra
+/// for archives; one that is there is pointed at `exe`.
+pub fn retire(exe: &str, classes_root: &str) -> bool {
+    let folders = any_verb_ours(classes_root);
+    if folders && !chosen_for_archives(classes_root) {
+        clean_up(classes_root);
+        return true;
     }
-    let removed = remove_archive_verbs(classes_root);
-    let there = CURRENT_USER.open(format!(r"{classes_root}\{PROGID}")).is_ok();
-    let added = there && !app_registered(exe, classes_root) && register_app(exe, classes_root).is_ok();
-    removed || added
+    clean_up_verbs(classes_root);
+    let listed = CURRENT_USER.open(format!(r"{}\RegisteredApplications", software_root(classes_root))).and_then(|k| k.get_string(APP_NAME)).is_ok();
+    if listed && !app_registered(exe, classes_root) {
+        if let Err(e) = register_app(exe, classes_root) {
+            log::warn!("archives: the registration could not follow the program: {e:#}");
+        }
+    }
+    folders
 }
 
 /// Another program's folder handler (Discord, 2026-11-29: File Pilot's `Directory\shell\open`, left pointing at an exe that was
@@ -145,9 +166,11 @@ pub fn other_folder_handler(classes_root: &str) -> Option<OtherHandler> {
 }
 
 
+/// (what the older versions did, for the tests)
 /// Puts our command in the place of another program's folder handler (`Directory\shell`), keeping its values to be put back by
 /// [`disable`]. This is what the "use rustyfiles anyway" choice does.
-pub fn take_over_folders(exe: &str, classes_root: &str) -> anyhow::Result<()> {
+#[cfg(test)]
+fn take_over_folders(exe: &str, classes_root: &str) -> anyhow::Result<()> {
     let base = CURRENT_USER.create(classes_root)?;
     let backup = CURRENT_USER.create(backup_key(classes_root))?;
     for (class, default_name, open_name, saved_name) in HANDLER_CLASSES {
@@ -170,49 +193,6 @@ pub fn take_over_folders(exe: &str, classes_root: &str) -> anyhow::Result<()> {
 }
 
 
-
-/// The exe our `Folder\shell\open` command points at (None when not enabled).
-pub fn registered_exe(classes_root: &str) -> Option<std::path::PathBuf> {
-    let v = CURRENT_USER.open(format!(r"{classes_root}\Folder\shell\open\command")).and_then(|k| k.get_string("")).ok()?;
-    let v = v.trim();
-    let exe = match v.strip_prefix('"') {
-        Some(rest) => rest.split('"').next()?,
-        None => v.split(' ').next()?,
-    };
-    crate::ours::is_ours(exe).then(|| exe.into())
-}
-
-/// What [`heal`] did.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Healed {
-    Nothing,
-    /// The registered program was gone (moved, rebuilt elsewhere): the registration names this one now.
-    Pointed,
-    /// Something else took folders back from us: the rest of our registration was removed.
-    Withdrew,
-}
-
-/// While we are the default, a registered exe that no longer exists (moved, rebuilt elsewhere,
-/// its folder cleaned) would leave Windows unable to open any folder: point it at `current`.
-///
-/// When `Folder\shell\open` no longer names us while other verbs do, something else changed it: the user, another file manager, or an
-/// antivirus that rolled us back. That is never written over. The original wrote the whole registration again here (its issue 97), and
-/// on 2026-12-25 it did so half a minute after Kaspersky had undone it. What is left of ours goes instead, so that every folder opens
-/// one way again, and the user can turn it on again from Home's quick setup or Settings.
-pub fn heal(current: &str, classes_root: &str) -> Healed {
-    if !std::path::Path::new(current).exists() {
-        return Healed::Nothing;
-    }
-    match registered_exe(classes_root) {
-        Some(old) if !old.exists() && enable(current, classes_root).is_ok() => Healed::Pointed,
-        Some(_) => Healed::Nothing,
-        None if any_verb_ours(classes_root) => {
-            clean_up(classes_root);
-            Healed::Withdrew
-        }
-        None => Healed::Nothing,
-    }
-}
 
 /// True when the argument should be handed back to Explorer (shell namespaces, non-folders).
 pub fn should_forward_to_explorer(arg: &str) -> bool {
@@ -389,18 +369,11 @@ mod tests {
         assert!(app_registered(r"C:\Qomra\rustyfiles.exe", &root));
         let fa = CURRENT_USER.open(format!(r"Software\rustyfiles-test-{}\Qomra\Capabilities\FileAssociations", std::process::id())).unwrap();
         assert_eq!(fa.get_string(".zip").unwrap(), PROGID);
-        // an older registration: its archive verb overrides go
+        // an older registration still: its archive verbs
         let base = CURRENT_USER.create(&root).unwrap();
         set_command(&base, &format!(r"{}\command", ARCHIVE_VERBS[1]), r#""C:\Qomra\rustyfiles.exe" "%1""#).unwrap();
-        assert!(add_archives(r"C:\Qomra\rustyfiles.exe", &root));
-        assert!(!ours(&root, ARCHIVE_VERBS[1]));
-        assert!(!add_archives(r"C:\Qomra\rustyfiles.exe", &root)); // nothing left to do
-        // what someone took away is not written again
-        let _ = base.remove_tree(format!(r"{RECYCLE_BIN_CLSID}\shell\open"));
-        let _ = base.remove_tree(PROGID);
-        assert!(!add_archives(r"C:\Qomra\rustyfiles.exe", &root));
-        assert!(!ours(&root, &format!(r"{RECYCLE_BIN_CLSID}\shell\open")));
-        assert!(CURRENT_USER.open(format!(r"{root}\{PROGID}")).is_err());
+        assert!(clean_up(&root));
+        assert!(!ours(&root, ARCHIVE_VERBS[1]) && !any_verb_ours(&root));
         enable(r"C:\Qomra\rustyfiles.exe", &root).unwrap();
         disable(&root).unwrap();
         assert!(!is_enabled(&root));
@@ -428,72 +401,57 @@ mod tests {
         assert!(!should_forward_to_explorer(r"C:\Windows"));
     }
 
-    #[test]
-    fn a_registration_from_before_an_archive_type_was_added_gains_it() {
-        let root = format!(r"Software\rustyfiles-types-{}\Classes", std::process::id());
-        let fa = format!(r"Software\rustyfiles-types-{}\Qomra\Capabilities\FileAssociations", std::process::id());
-        let progids = format!(r"{root}\.gz\OpenWithProgids");
-        enable(r"C:\Qomra\rustyfiles.exe", &root).unwrap();
-        assert_eq!(CURRENT_USER.open(&fa).unwrap().get_string(".gz").unwrap(), PROGID);
-        assert!(CURRENT_USER.open(&progids).unwrap().get_string(PROGID).is_ok());
-        // as a version that did not offer itself for .gz left it
-        CURRENT_USER.options().read().write().open(&fa).unwrap().remove_value(".gz").unwrap();
-        CURRENT_USER.options().read().write().open(&progids).unwrap().remove_value(PROGID).unwrap();
-        assert!(!app_registered(r"C:\Qomra\rustyfiles.exe", &root));
-        assert!(add_archives(r"C:\Qomra\rustyfiles.exe", &root));
-        assert_eq!(CURRENT_USER.open(&fa).unwrap().get_string(".gz").unwrap(), PROGID);
-        assert!(CURRENT_USER.open(&progids).unwrap().get_string(PROGID).is_ok());
-        assert!(!add_archives(r"C:\Qomra\rustyfiles.exe", &root), "nothing left to do");
-        disable(&root).unwrap();
-        let _ = CURRENT_USER.remove_tree(format!(r"Software\rustyfiles-types-{}", std::process::id()));
-    }
-
-    #[test]
-    fn heals_a_missing_exe() {
-        let root = format!(r"Software\rustyfiles-heal-{}\Classes", std::process::id());
-        let me = std::env::current_exe().unwrap().display().to_string();
-        enable(r"C:\yok\Qomra\rustyfiles.exe", &root).unwrap();
-        assert_eq!(registered_exe(&root), Some(std::path::PathBuf::from(r"C:\yok\Qomra\rustyfiles.exe")));
-        // current_exe is a test binary: put it in a folder of ours for the "is it ours" check
-        let home = std::env::temp_dir().join(format!("rf-heal-{}", std::process::id())).join(crate::ours::HOME);
-        std::fs::create_dir_all(&home).unwrap();
-        let fake = home.join("rustyfiles.exe");
-        std::fs::copy(&me, &fake).unwrap();
-        assert_eq!(heal(&fake.display().to_string(), &root), Healed::Pointed);
-        assert_eq!(registered_exe(&root), Some(fake.clone()));
-        assert_eq!(heal(&fake.display().to_string(), &root), Healed::Nothing); // already fine
-        let _ = CURRENT_USER.remove_tree(format!(r"Software\rustyfiles-heal-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(home.parent().unwrap());
-    }
-
+    /// What an older version registered, whole or in part, goes at the first start of this one, and nothing of it is written again.
     /// 2026-12-25, beta.2 on the owner's PC: Kaspersky put Explorer's command in `Folder\shell\open` and left the rest, and the next
     /// start wrote the registration again.
     #[test]
-    fn a_registration_something_else_undid_is_not_written_again() {
-        let software = format!(r"Software\rustyfiles-test-undone-{}", std::process::id());
+    fn an_older_registration_is_retired_whole_or_half_undone() {
+        let software = format!(r"Software\rustyfiles-test-retire-{}", std::process::id());
         let root = format!(r"{software}\Classes");
-        let me = std::env::current_exe().unwrap().display().to_string();
+        let me = r"C:\Qomra\rustyfiles.exe";
         let open = r"Folder\shell\open";
         let traces = || any_verb_ours(&root) || CURRENT_USER.open(format!(r"{root}\{PROGID}")).is_ok() || CURRENT_USER.open(format!(r"{software}\Qomra")).is_ok();
-        for left in [Some(r"%SystemRoot%\Explorer.exe"), Some(""), None] {
-            enable(r"C:\Qomra\rustyfiles.exe", &root).unwrap();
+        assert!(!retire(me, &root), "nothing was registered");
+        assert!(!traces(), "and nothing is now");
+        for left in [Some(r#""C:\Qomra\rustyfiles.exe" "%1""#), Some(r"%SystemRoot%\Explorer.exe"), Some(""), None] {
+            enable(me, &root).unwrap();
             let base = CURRENT_USER.create(&root).unwrap();
             match left {
                 Some(c) => set_command(&base, &format!(r"{open}\command"), c).unwrap(),
                 None => base.remove_tree(format!(r"{open}\command")).unwrap(),
             }
-            assert_eq!(heal(&me, &root), Healed::Withdrew, "{left:?}");
+            assert!(retire(me, &root), "{left:?}: folders opened here");
             assert!(!traces(), "{left:?}: nothing of ours is left");
             assert!(CURRENT_USER.open(format!(r"{root}\{open}")).is_err(), "{left:?}: Windows' own verb is no longer covered");
-            assert_eq!(heal(&me, &root), Healed::Nothing, "{left:?}: once");
+            assert!(!retire(me, &root), "{left:?}: once");
         }
         // another file manager took folders over: its command stays, ours go
-        enable(r"C:\Qomra\rustyfiles.exe", &root).unwrap();
+        enable(me, &root).unwrap();
         let theirs = r#""C:\other\other.exe" "%1""#;
         set_command(&CURRENT_USER.create(&root).unwrap(), &format!(r"{open}\command"), theirs).unwrap();
-        assert_eq!(heal(&me, &root), Healed::Withdrew);
+        assert!(retire(me, &root));
         assert!(!traces());
         assert_eq!(verb_command(&root, open).as_deref(), Some(theirs));
+        let _ = CURRENT_USER.remove_tree(software);
+    }
+
+    /// Someone who picked Qomra for archives in Windows' Default apps keeps that, and it follows a program that moved.
+    #[test]
+    fn archives_stay_with_whoever_picked_them() {
+        let software = format!(r"Software\rustyfiles-test-archives-{}", std::process::id());
+        let root = format!(r"{software}\Classes");
+        let command = || verb_command(&root, &format!(r"{PROGID}\shell\open"));
+        enable(r"C:\Qomra\rustyfiles.exe", &root).unwrap();
+        CURRENT_USER.create(format!(r"{software}\Microsoft\Windows\CurrentVersion\Explorer\FileExts\.zip\UserChoice")).unwrap().set_string("ProgId", PROGID).unwrap();
+        assert!(retire(r"C:\Qomra\rustyfiles.exe", &root));
+        assert!(!any_verb_ours(&root));
+        assert_eq!(command().as_deref(), Some(r#""C:\Qomra\rustyfiles.exe" "%1""#));
+        assert!(!retire(r"D:\Qomra\rustyfiles.exe", &root));
+        assert_eq!(command().as_deref(), Some(r#""D:\Qomra\rustyfiles.exe" "%1""#));
+        // taken out of Windows' list by something else: not written again
+        CURRENT_USER.options().read().write().open(format!(r"{software}\RegisteredApplications")).unwrap().remove_value(APP_NAME).unwrap();
+        assert!(!retire(r"C:\Qomra\rustyfiles.exe", &root));
+        assert_eq!(command().as_deref(), Some(r#""D:\Qomra\rustyfiles.exe" "%1""#));
         let _ = CURRENT_USER.remove_tree(software);
     }
 

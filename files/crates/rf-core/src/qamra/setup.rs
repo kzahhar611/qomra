@@ -188,26 +188,31 @@ impl Looked {
 /// What the "Defaults" step (SC-08) turns on and off.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Part {
-    /// Folders open in Qomra.
+    /// Folders open in Qomra while it runs.
     Files,
-    /// Qomra's task manager opens in place of Windows'.
+    /// Ctrl+Shift+Esc opens Qomra's task manager while Qomra runs.
     Tasks,
     Sensors,
     Admin,
+    /// Qomra starts with Windows, in the background.
     Autostart,
 }
 
 impl Part {
     pub const ALL: [Part; 5] = [Part::Files, Part::Tasks, Part::Sensors, Part::Admin, Part::Autostart];
 
-    /// The name the task manager's `--qomra-setup` knows it by, and its bit in the answer. Folders are this program's own.
+    /// Whether Windows asks for an administrator before it.
+    pub fn asks(self) -> bool {
+        self.told().is_some()
+    }
+
+    /// The name the task manager's `--qomra-setup` knows it by, and its bit in the answer. The rest is
+    /// this program's own, and needs no administrator.
     fn told(self) -> Option<(&'static str, i32)> {
         match self {
-            Part::Files => None,
-            Part::Tasks => Some(("taskmgr", 1)),
+            Part::Files | Part::Tasks | Part::Autostart => None,
             Part::Sensors => Some(("sensors", 2)),
             Part::Admin => Some(("admin", 4)),
-            Part::Autostart => Some(("autostart", 8)),
         }
     }
 }
@@ -215,13 +220,14 @@ impl Part {
 /// One for each of [`Part::ALL`].
 pub type Parts = [bool; 5];
 
-/// What the switches stand at before anyone touched them. The first time the two that make Qomra the default are offered on, beside
+/// What the switches stand at before anyone touched them. The first time the three that make Qomra the default are offered on, beside
 /// what is on already; later the step shows what is.
 pub fn offered(first_time: bool, now: Parts) -> Parts {
     let mut p = now;
     if first_time {
         p[Part::Files as usize] = true;
         p[Part::Tasks as usize] = true;
+        p[Part::Autostart as usize] = true;
     }
     p
 }
@@ -299,19 +305,20 @@ mod tests {
     #[test]
     fn continue_changes_only_what_is_not_so_already() {
         let first = offered(true, Parts::default());
-        assert_eq!(first, [true, true, false, false, false]);
-        assert_eq!(changes(first, Parts::default()), [(Part::Files, true), (Part::Tasks, true)]);
+        assert_eq!(first, [true, true, false, false, true]);
+        assert_eq!(changes(first, Parts::default()), [(Part::Files, true), (Part::Tasks, true), (Part::Autostart, true)]);
+        assert!(arguments(&changes(first, Parts::default())).is_empty(), "what is offered on asks for no administrator");
         assert_eq!(changes(first, first), []);
         assert_eq!(offered(false, Parts::default()), Parts::default(), "someone who turned them off is not asked again");
         let c = changes([true, false, true, false, true], [false, true, false, false, false]);
-        assert_eq!(arguments(&c), ["-taskmgr", "+sensors", "+autostart"]);
+        assert_eq!(arguments(&c), ["+sensors"]);
         assert!(arguments(&[(Part::Files, true)]).is_empty());
     }
 
     #[test]
     fn the_task_managers_answer_is_read() {
         assert_eq!(answer(256), Some((Parts::default(), false)));
-        assert_eq!(answer(256 + 1 + 8), Some(([false, true, false, false, true], false)));
+        assert_eq!(answer(256 + 1 + 4 + 8), Some(([false, false, false, true, false], false)));
         assert_eq!(answer(256 + 2 + 16), Some(([false, false, true, false, false], true)));
         for not in [0, 1, 50, 87, 255, 288, -1073741819] {
             assert_eq!(answer(not), None);

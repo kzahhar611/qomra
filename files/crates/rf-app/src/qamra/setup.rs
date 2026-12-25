@@ -114,35 +114,54 @@ fn defaults_file() -> Option<PathBuf> {
     settings::app_dir().map(|d| d.join("qamra-setup-defaults"))
 }
 
+/// Starts Qomra with Windows, or no longer: whether it does now. Not for the interface thread.
+fn start_with_windows(on: bool) -> bool {
+    match std::env::current_exe().map(|e| rf_win::package::launch_path(&e)) {
+        Ok(exe) => {
+            if let Err(e) = rf_win::dialogs::set_start_with_windows(&exe, on) {
+                log::warn!("setup, start with Windows: {e}");
+            }
+        }
+        Err(e) => log::warn!("setup, start with Windows: {e}"),
+    }
+    rf_win::dialogs::starts_with_windows()
+}
+
 /// What each part is called.
 fn part_name(part: Part) -> &'static str {
     match part {
         Part::Files => tr("افتح الفولدرات في قمرة بدل Windows", "Open folders in Qomra instead of File Explorer"),
         Part::Tasks => tr("افتح مدير مهام قمرة بدل بتاع Windows", "Open Qomra's task manager instead of Windows'"),
         Part::Sensors => tr("اقرا حرارة المعالج واستهلاكه", "Read processor temperature and power"),
-        Part::Admin => tr("شغّله دايمًا بصلاحيات المسؤول", "Always run it as administrator"),
-        Part::Autostart => tr("ابدأه مع Windows", "Start it with Windows"),
+        Part::Admin => tr("شغّل مدير المهام دايمًا بصلاحيات المسؤول", "Always run the task manager as administrator"),
+        Part::Autostart => tr("ابدأ قمرة مع Windows", "Start Qomra with Windows"),
     }
 }
 
 /// The line under it while choosing.
 fn part_about(part: Part) -> &'static str {
     match part {
-        Part::Files => tr("بيشمل Win+E وسلة المهملات، وتقدر ترجّعه من الإعدادات", "Includes Win+E and the Recycle Bin. You can switch back in Settings"),
+        Part::Files => tr(
+            "مع Win+E، طول ما قمرة شغالة. «هذا الكمبيوتر» وسلة المهملات يفضلوا في Windows",
+            "Includes Win+E, while Qomra is running. This PC and the Recycle Bin stay in Windows",
+        ),
         Part::Tasks => tr(
-            "مع Ctrl+Shift+Esc. بيثبّت خدمة قمرة، فشغّله لو الحساب ده بتاعك لوحدك",
-            "With Ctrl+Shift+Esc. Installs Qomra's service, so use it on an account only you use",
+            "مع Ctrl+Shift+Esc، طول ما قمرة شغالة. مش محتاج موافقة المسؤول",
+            "With Ctrl+Shift+Esc, while Qomra is running. Needs no administrator approval",
         ),
         Part::Sensors => tr("محتاج خدمة قمرة، وبيثبّت برنامج التشغيل PawnIO", "Needs Qomra's service and installs the PawnIO driver"),
         Part::Admin => tr("عشان يوصل للبرامج اللي Windows بيحميها", "So it can manage programs Windows protects"),
-        Part::Autostart => tr("في الخلفية من غير نافذة", "In the background, without a window"),
+        Part::Autostart => tr(
+            "في الخلفية من غير نافذة، عشان الاتنين اللي فوق يشتغلوا من أول ما تفتح الجهاز",
+            "In the background, without a window, so the two above work as soon as you sign in",
+        ),
     }
 }
 
 /// The line under it once "Continue" was pressed.
 fn part_fate(part: Part, on: bool, fate: Fate) -> &'static str {
     match (fate, part) {
-        (Fate::Waiting, Part::Autostart) => tr("بنجهّزه", "Setting it up"),
+        (Fate::Waiting, _) if !part.asks() => tr("بنجهّزه", "Setting it up"),
         (Fate::Waiting, _) => tr("مستنيين موافقتك في نافذة Windows", "Waiting for your approval in the Windows prompt"),
         (Fate::Done, _) if !on => tr("رجع زي ما كان", "Back to how it was"),
         (Fate::Done, Part::Files) => tr("بقت بتفتح في قمرة", "They now open in Qomra"),
@@ -150,7 +169,7 @@ fn part_fate(part: Part, on: bool, fate: Fate) -> &'static str {
         (Fate::Done, Part::Sensors) => tr("بقت بتظهر في مدير المهام", "Now shown in the task manager"),
         (Fate::Done, Part::Admin) => tr("من المرة الجاية اللي يفتح فيها", "From the next time it opens"),
         (Fate::Done, Part::Autostart) => tr("من المرة الجاية اللي تدخل فيها على Windows", "From your next sign-in"),
-        (Fate::Declined, Part::Tasks) if on => tr("الموافقة اترفضت، فمدير مهام Windows لسه بيفتح", "Approval was declined, so Windows' Task Manager still opens"),
+        (Fate::Declined, Part::Admin) if on => tr("الموافقة اترفضت، فمدير المهام هيفضل شغال بصلاحياتك العادية", "Approval was declined, so the task manager keeps running with your normal rights"),
         (Fate::Declined, _) => tr("الموافقة اترفضت، ففضل زي ما كان", "Approval was declined, so it stayed as it was"),
         (Fate::Failed, _) => tr("Windows ما كمّلهاش، ففضل زي ما كان", "Windows could not finish it, so it stayed as it was"),
     }
@@ -256,12 +275,15 @@ impl SetupView {
     /// Learns what is on already. The switches wait for it: one that stands wrong would change what nobody asked to change.
     fn look_at_defaults(&mut self, cx: &mut Context<Self>) {
         self.defaults = Defaults::default();
+        let (files, tasks) = { let s = cx.global::<Settings>(); (s.catch_explorer_windows, s.qomra_task_key) };
         cx.spawn(async move |this, cx| {
             let (first_time, now) = cx
                 .background_executor()
-                .spawn(async {
+                .spawn(async move {
                     let mut now = crate::qamra_tasks::set_up(&[]).map_or(Parts::default(), |(on, _)| on);
-                    now[Part::Files as usize] = rf_win::default_fm::is_enabled(rf_win::default_fm::CLASSES);
+                    now[Part::Files as usize] = files;
+                    now[Part::Tasks as usize] = tasks;
+                    now[Part::Autostart as usize] = rf_win::dialogs::starts_with_windows();
                     (defaults_file().is_none_or(|f| !f.exists()), now)
                 })
                 .await;
@@ -300,13 +322,22 @@ impl SetupView {
                     }
                 })
                 .await;
-            if let Some((_, on)) = todo.iter().copied().find(|(p, _)| *p == Part::Files) {
-                let is = cx.background_executor().spawn(async move { crate::suggest::set_file_manager(on) }).await;
+            for (part, on) in todo.iter().copied().filter(|(p, _)| !p.asks()) {
+                let is = match part {
+                    Part::Autostart => cx.background_executor().spawn(async move { start_with_windows(on) }).await,
+                    _ => on,
+                };
                 let _ = this.update(cx, |v: &mut SetupView, cx| {
-                    if is == on {
-                        settings::update(cx, |s| s.catch_explorer_windows = on);
-                    }
-                    v.settle(Part::Files, is, Fate::Failed);
+                    settings::update(cx, |s| {
+                        match part {
+                            Part::Files => s.catch_explorer_windows = on,
+                            Part::Tasks => s.qomra_task_key = on,
+                            _ => {}
+                        }
+                        // (all three work only while Qomra runs, also with its window closed)
+                        s.run_in_background |= on;
+                    });
+                    v.settle(part, is, Fate::Failed);
                     cx.notify();
                 });
             }
@@ -314,11 +345,10 @@ impl SetupView {
             if !words.is_empty() {
                 let answer = cx.background_executor().spawn(async move { crate::qamra_tasks::set_up(&words) }).await;
                 let _ = this.update(cx, |v, cx| {
-                    for (part, _) in todo.iter().filter(|(p, _)| *p != Part::Files) {
+                    for (part, _) in todo.iter().filter(|(p, _)| p.asks()) {
                         let was = v.defaults.now[*part as usize];
                         let (is, not) = match answer {
-                            // (starting with Windows asks for nothing: a no was not about it)
-                            Some((on, declined)) => (on[*part as usize], if declined && *part != Part::Autostart { Fate::Declined } else { Fate::Failed }),
+                            Some((on, declined)) => (on[*part as usize], if declined { Fate::Declined } else { Fate::Failed }),
                             None => (was, Fate::Failed),
                         };
                         v.settle(*part, is, not);
@@ -791,7 +821,7 @@ impl SetupView {
             let mut rows = v_flex().w_full().gap_3();
             for (part, on, fate) in d.doing.iter().copied() {
                 let (icon, ink, state) = match fate {
-                    Fate::Waiting if part == Part::Autostart => (L::LoaderCircle, p.text_secondary, tr("شغالين", "Working")),
+                    Fate::Waiting if !part.asks() => (L::LoaderCircle, p.text_secondary, tr("شغالين", "Working")),
                     Fate::Waiting => (L::LoaderCircle, p.text_secondary, tr("مستنيك", "Waiting")),
                     Fate::Done => (L::CircleCheck, p.accent, tr("تمام", "Good")),
                     Fate::Declined | Fate::Failed => (L::TriangleAlert, p.danger, tr("ما اتعملش", "Not done")),
@@ -810,7 +840,10 @@ impl SetupView {
                         }),
                 );
             }
-            let (a, b) = if d.busy() {
+            let asks = d.doing.iter().any(|(part, _, _)| part.asks());
+            let (a, b) = if d.busy() && !asks {
+                (tr("بنجهّز اختياراتك", "Setting up your choices"), "")
+            } else if d.busy() {
                 (tr("بنجهّز اختياراتك", "Setting up your choices"), tr("وافق في نافذة Windows لما تظهر.", "Approve in the Windows prompt when it appears."))
             } else {
                 (
@@ -821,16 +854,16 @@ impl SetupView {
             return v_flex().gap(px(28.)).child(Self::heading(a, b, p)).child(rows);
         }
         let group = |name: &'static str| v_flex().w_full().gap_2().child(div().text_sm().font_weight(FontWeight::MEDIUM).text_color(p.text).child(para(name)));
-        let mut files = group(tr("مدير الملفات", "File manager"));
+        let mut instead = group(tr("قمرة بدل Windows", "Qomra instead of Windows"));
         let mut tasks = group(tr("مدير المهام", "Task manager"));
         let on = d.wanted.unwrap_or_default();
         let known = d.wanted.is_some();
         for (part, id, switch_id) in [
             (Part::Files, "su-d-files", "su-ds-files"),
             (Part::Tasks, "su-d-tasks", "su-ds-tasks"),
+            (Part::Autostart, "su-d-auto", "su-ds-auto"),
             (Part::Sensors, "su-d-sensors", "su-ds-sensors"),
             (Part::Admin, "su-d-admin", "su-ds-admin"),
-            (Part::Autostart, "su-d-auto", "su-ds-auto"),
         ] {
             let flip = move |v: &mut SetupView, cx: &mut Context<Self>| {
                 if let Some(w) = &mut v.defaults.wanted {
@@ -847,16 +880,19 @@ impl SetupView {
                     cx.stop_propagation();
                     flip(v, cx);
                 })));
-            if part == Part::Files { files = files.child(one) } else { tasks = tasks.child(one) }
+            if part.asks() { tasks = tasks.child(one) } else { instead = instead.child(one) }
         }
         v_flex()
             .gap_6()
             .child(Self::heading(
                 tr("خلّي قمرة هي الأساسية على جهازك", "Make Qomra the default on your PC"),
-                tr("مفيش حاجة بتتغير قبل ما تدوس كمّل، وWindows هيطلب موافقتك.", "Nothing changes until you press Continue. Windows will ask for your approval."),
+                tr(
+                    "مفيش حاجة بتتغير قبل ما تدوس كمّل. Windows هيطلب موافقتك على آخر اختيارين بس.",
+                    "Nothing changes until you press Continue. Windows asks for approval only for the last two.",
+                ),
                 p,
             ))
-            .child(files)
+            .child(instead)
             .child(tasks)
     }
 

@@ -192,8 +192,15 @@ fn half_undone(classes_root: &str) -> bool {
 /// Takes away every trace of our registration, each by itself: what is there may be only a part of it. A verb that names another
 /// program stays. True when something of ours was there.
 pub fn clean_up(classes_root: &str) -> bool {
-    let verbs = any_verb_ours(classes_root);
     let registered = CURRENT_USER.open(format!(r"{classes_root}\{PROGID}")).is_ok() || CURRENT_USER.open(backup_key(classes_root)).is_ok();
+    let removed = clean_up_verbs(classes_root);
+    unregister_app(classes_root);
+    removed || registered
+}
+
+/// The folders' part of [`clean_up`]: the registration as an app that opens archives stays.
+pub fn clean_up_verbs(classes_root: &str) -> bool {
+    let verbs = any_verb_ours(classes_root);
     if verbs && let Ok(base) = CURRENT_USER.create(classes_root) {
         if ours(classes_root, FOLDER_OPEN) || half_undone(classes_root) {
             let _ = base.remove_tree(FOLDER_OPEN);
@@ -216,8 +223,7 @@ pub fn clean_up(classes_root: &str) -> bool {
         }
     }
     let archives = remove_archive_verbs(classes_root);
-    unregister_app(classes_root);
-    verbs || registered || archives
+    verbs || archives
 }
 
 /// Removes our overrides (the system defaults under HKLM take over again), and gives another program's folder handler back when we

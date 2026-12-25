@@ -54,12 +54,15 @@ pub fn startup() {
         .run();
 }
 
-/// Registrations that are on follow this install: the default file manager, DirectLook's start
+/// Registrations that are on follow this install: the app for archives, DirectLook's start
 /// with Windows, and the Open/Save dialog DLL (a per-build copy).
 fn after_install_or_update() {
     let Ok(me) = std::env::current_exe().map(|e| rf_win::package::launch_path(&e)) else { return };
-    if rf_win::default_fm::is_enabled(rf_win::default_fm::CLASSES) {
-        let _ = rf_win::default_fm::enable(&me.display().to_string(), rf_win::default_fm::CLASSES);
+    // (an older version registered itself to open folders: taken back, and they open here the new way)
+    if rf_win::default_fm::retire(&me.display().to_string(), rf_win::default_fm::CLASSES) {
+        let mut s = crate::settings::Settings::load_raw();
+        s.catch_explorer_windows = true;
+        s.save();
     }
     // the start at sign-in written by an older version opened a window: it starts in the background now
     if rf_win::dialogs::starts_with_windows() {
@@ -171,23 +174,31 @@ fn stop_all_of_us() {
     }
 }
 
+/// Windows' taskbar, when a Dock that is off now left it hidden: the note about Explorer's auto-hide is removed whenever it is put back.
+pub fn taskbar_left_hidden() {
+    if crate::settings::path().and_then(|p| p.parent().map(|d| d.join(rf_win::taskbar_autohide::NOTE_FILE))).is_some_and(|n| n.exists()) {
+        log::warn!("the taskbar was left hidden by a Dock that is off: put back");
+        std::thread::spawn(restore_taskbar);
+    }
+}
+
 /// Runs the guard's own restore and waits for it, a minute and a half at most (it tries for a minute itself).
 fn restore_taskbar() {
     let Some(dir) = crate::settings::path().and_then(|p| p.parent().map(Path::to_path_buf)) else { return };
     let guard = rf_win::taskbar_hide::guard_next_to_exe();
     let Ok(mut child) = std::process::Command::new(&guard).arg("--restore-taskbar").arg("--state-dir").arg(&dir).spawn() else {
-        log::warn!("uninstall: the taskbar's guard could not be started");
+        log::warn!("the taskbar's guard could not be started");
         rf_win::taskbar_autohide::release(&dir);
         return;
     };
     for _ in 0..900 {
         match child.try_wait() {
-            Ok(Some(s)) => return log::info!("uninstall: Windows' taskbar was put back ({s})"),
+            Ok(Some(s)) => return log::info!("Windows' taskbar was put back ({s})"),
             Ok(None) => std::thread::sleep(Duration::from_millis(100)),
             Err(_) => return,
         }
     }
-    log::warn!("uninstall: the taskbar's guard did not end in time");
+    log::warn!("the taskbar's guard did not end in time");
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -735,7 +746,7 @@ pub fn ask_first_start(cx: &mut gpui_kit::App) {
         std::thread::sleep(Duration::from_millis(700));
         let classes = rf_win::default_fm::CLASSES;
         let other = rf_win::default_fm::other_folder_handler(classes).is_some_and(|o| o.program_exists);
-        if !asks_at_first_start(portable, other, rf_win::package::is_packaged()) || rf_win::default_fm::is_enabled(classes) {
+        if !asks_at_first_start(portable, other, rf_win::package::is_packaged()) || crate::settings::Settings::load_raw().catch_explorer_windows {
             return None;
         }
         Some(ticks_dialogs(rf_win::dialog_reg::is_enabled(rf_win::dialog_reg::CLASSES), crate::file_dialogs_turned_off_by_hand()))

@@ -318,6 +318,10 @@ pub mod default_fm {
         Ok(())
     }
 
+    /// (Windows only: what an older version registered there)
+    pub fn retire(_exe: &str, _classes: &str) -> bool { false }
+    pub fn register_app(_exe: &str, _classes: &str) -> anyhow::Result<()> { Ok(()) }
+
     /// mimeapps.list without us as the program of `inode/directory`: our name leaves the line, another program's stays, and a
     /// line left empty goes.
     pub fn without_us(text: &str) -> String {

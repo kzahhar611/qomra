@@ -243,6 +243,7 @@ pub fn run_uninstall_mode() -> Option<i32> {
     if args.len() != 1 {
         return Some(87);
     }
+    crate::qomra_setup::close_windows();
     let id = argus_app::config::identifier();
     let Ok(account) = portable_cleanup::current_account() else {
         return Some(1);

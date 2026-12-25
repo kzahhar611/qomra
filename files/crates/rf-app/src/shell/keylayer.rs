@@ -468,6 +468,9 @@ impl Actions for GpuiActions<'_> {
     }
 
     fn open_task_manager(&mut self) {
+        if self.cx.try_global::<Settings>().is_some_and(|s| s.qomra_task_key) {
+            return crate::qamra_tasks::open();
+        }
         // (off the interface thread: the call is made on the shell thread inside; HyperTask first, Windows' Task Manager if it fails)
         crate::dock::actions::open_task_manager_using(true);
     }
@@ -536,19 +539,25 @@ pub enum Role {
 
 static ROLE: std::sync::OnceLock<Role> = std::sync::OnceLock::new();
 
-/// Whether this process takes Win+E alone: rustyfiles is the default file manager, and (in the file manager's process) no dock runs.
+/// Whether this process takes Win+E alone: folders open in rustyfiles (`catch_explorer_windows`), and (in the file manager's process) no dock runs.
 ///
 /// WHY (issue 44): Windows 11 26H2 and 25H2 are given a new Win+E path that starts File Explorer directly,
 /// without the registry key the default-file-manager setting writes (Directory Opus has the same trouble; their forum names a feature
 /// flag, 63202390). Catching the chord with the keyboard layer is what still works, as long as a rustyfiles process runs.
-pub fn win_e_wanted(role: Role, default_fm: bool, dock_enabled: bool) -> bool {
-    default_fm && (role == Role::Dock || !dock_enabled)
+pub fn win_e_wanted(role: Role, folders_here: bool, dock_enabled: bool) -> bool {
+    folders_here && (role == Role::Dock || !dock_enabled)
 }
 
-/// Whether this process takes Ctrl+Shift+Esc for HyperTask: the setting is on, the add-on is installed, and (in the file manager's
+/// Whether this process takes Ctrl+Shift+Esc for a task manager of ours: its setting is on, its program is there, and (in the file manager's
 /// process) no dock runs, so that one process takes it and never both. Needs no Windows key or Alt+Tab switch.
 pub fn task_manager_wanted(role: Role, setting: bool, installed: bool, dock_enabled: bool) -> bool {
     setting && installed && (role == Role::Dock || !dock_enabled)
+}
+
+/// Whether Ctrl+Shift+Esc is asked for and there is a program to open with it: Qomra's own task manager, or the HyperTask add-on.
+fn our_task_manager_on(cx: &App) -> bool {
+    let (own, addon) = cx.try_global::<Settings>().map_or((false, false), |s| (s.qomra_task_key, s.hypertask_key));
+    (own && crate::qamra_tasks::program().is_some()) || (addon && hypertask_installed())
 }
 
 /// Whether the HyperTask add-on is installed, as the last look found it: 0 not looked yet, 1 no, 2 yes. [`watch`] looks again every few
@@ -600,8 +609,8 @@ pub fn set_clip_open(cx: &mut App, on: bool) {
     }
 }
 
-/// The file manager's process: takes Win+E while rustyfiles is the default file manager and no dock runs, and looks again every few
-/// seconds (the Settings switch writes the registry, not the settings file). Not for test copies.
+/// The file manager's process: takes Win+E while folders open in rustyfiles and no dock runs, and looks again every few
+/// seconds. Not for test copies.
 pub fn watch_main(cx: &mut App) {
     apply(cx, Role::Main);
     watch(cx, Role::Main);
@@ -614,9 +623,9 @@ pub fn watch(cx: &mut App, role: Role) {
         let mut last = None;
         loop {
             cx.background_executor().timer(Duration::from_secs(4)).await;
-            let now = cx.update(|cx| (rf_win::default_fm::is_enabled(rf_win::default_fm::CLASSES), cx.try_global::<Settings>().is_some_and(|s| s.dock_enabled)));
+            let now = cx.update(|cx| cx.try_global::<Settings>().map_or((false, false), |s| (s.catch_explorer_windows, s.dock_enabled)));
             // (the file manager's process also asks whether the dock it would leave Win+E to is there at all)
-            let tm_on = cx.update(|cx| cx.try_global::<Settings>().is_some_and(|s| s.hypertask_key));
+            let tm_on = cx.update(|cx| cx.try_global::<Settings>().map(|s| (s.hypertask_key, s.qomra_task_key)));
             let tm_installed = cx.background_executor().spawn(async { crate::addons::program("hypertask").is_some() }).await;
             HYPERTASK_INSTALLED.store(if tm_installed { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
             let answers = if role == Role::Main && now.1 { cx.background_executor().spawn(async { crate::dock::control::is_running() }).await } else { true };
@@ -641,8 +650,8 @@ fn apply(cx: &mut App, role: Role) {
         Role::Main => (false, false),
     };
     let dock_enabled = dock_in_charge(role, cx.try_global::<Settings>().is_some_and(|s| s.dock_enabled), DOCK_ANSWERS.load(std::sync::atomic::Ordering::Relaxed));
-    let win_e = win_e_wanted(role, rf_win::default_fm::is_enabled(rf_win::default_fm::CLASSES), dock_enabled);
-    let task_manager = task_manager_wanted(role, cx.try_global::<Settings>().is_some_and(|s| s.hypertask_key), hypertask_installed(), dock_enabled);
+    let win_e = win_e_wanted(role, cx.try_global::<Settings>().is_some_and(|s| s.catch_explorer_windows), dock_enabled);
+    let task_manager = task_manager_wanted(role, our_task_manager_on(cx), true, dock_enabled);
     if !win && !alt && !win_e && !task_manager {
         stop_because(cx, "both settings are off");
         if role == Role::Dock {
@@ -678,13 +687,13 @@ fn apply(cx: &mut App, role: Role) {
             // the one line that says the layer is ready and what it does now (again when that changes, e.g. Explorer came back)
             let mut line = ready_line(win, alt, combos, host.log_only);
             if win_e && !combos {
-                // (with Win+E taken for the default file manager, only the other three chords are left to Explorer)
+                // (with Win+E taken, only the other three chords are left to Explorer)
                 line = line.replace("Win+E, Win+D, Win+R and Win+Shift+S are left to Explorer", "Win+D, Win+R and Win+Shift+S are left to Explorer");
-                line = if win || alt { format!("{line}; Win+E opens rustyfiles (the default file manager)") } else { "keys: ready - Win+E opens rustyfiles (the default file manager)".to_string() };
+                line = if win || alt { format!("{line}; Win+E opens rustyfiles") } else { "keys: ready - Win+E opens rustyfiles".to_string() };
             }
             if task_manager {
                 // (Ctrl+Shift+Esc needs no other switch: the line says it, whatever else is on)
-                line = if win || alt || win_e { format!("{line}; Ctrl+Shift+Esc opens HyperTask") } else { "keys: ready - Ctrl+Shift+Esc opens HyperTask".to_string() };
+                line = if win || alt || win_e { format!("{line}; Ctrl+Shift+Esc opens our task manager") } else { "keys: ready - Ctrl+Shift+Esc opens our task manager".to_string() };
             }
             if line != host.last_ready {
                 log::info!("{line}");
@@ -797,7 +806,7 @@ mod win_e_tests {
 
     #[test]
     fn win_e_is_taken_by_one_process_only_and_only_for_the_default_file_manager() {
-        assert!(!win_e_wanted(Role::Dock, false, true) && !win_e_wanted(Role::Main, false, false), "not the default file manager: never");
+        assert!(!win_e_wanted(Role::Dock, false, true) && !win_e_wanted(Role::Main, false, false), "folders open in Explorer: never");
         assert!(win_e_wanted(Role::Dock, true, true), "the dock runs: the dock takes it");
         assert!(!win_e_wanted(Role::Main, true, true), "... and the file manager leaves it to the dock");
         assert!(win_e_wanted(Role::Main, true, false), "no dock: the file manager takes it");

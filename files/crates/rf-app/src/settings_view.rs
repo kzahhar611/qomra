@@ -2090,7 +2090,6 @@ fn run_mode_card(p: &Palette, s: &Settings) -> AnyElement {
     let guard = std::env::current_exe().ok().and_then(|e| rf_win::shell_switch::guard_next_to(&e)).filter(|_| !rf_win::package::is_packaged());
     let facts: Facts = crate::run_mode::facts(
         s,
-        crate::DEFAULT_FM.load(std::sync::atomic::Ordering::Relaxed),
         rf_win::dialogs::starts_with_windows(),
         guard.as_ref().map(|g| rf_win::shell_switch::is_on(g)),
     );
@@ -2165,17 +2164,9 @@ fn choose_run_mode(to: crate::run_mode::Mode, now: crate::run_mode::Facts, guard
     let plan = crate::run_mode::plan(to, &now, running_as_shell);
     let apply = move |cx: &mut App| {
         settings::update(cx, |s| crate::run_mode::apply_settings(s, &plan));
-        let (fm, start) = (plan.default_fm, plan.start_with_windows);
-        if let (true, Ok(exe)) = (fm.is_some() || start.is_some(), std::env::current_exe().map(|e| rf_win::package::launch_path(&e))) {
+        let start = plan.start_with_windows;
+        if let (true, Ok(exe)) = (start.is_some(), std::env::current_exe().map(|e| rf_win::package::launch_path(&e))) {
             std::thread::spawn(move || {
-                if let Some(on) = fm {
-                    let classes = rf_win::default_fm::CLASSES;
-                    let r = if on { rf_win::default_fm::enable(&exe.display().to_string(), classes) } else { rf_win::default_fm::disable(classes) };
-                    if let Err(e) = r {
-                        log::warn!("run mode, default file manager: {e:#}");
-                    }
-                    crate::DEFAULT_FM.store(rf_win::default_fm::is_enabled(classes), std::sync::atomic::Ordering::Relaxed);
-                }
                 if let Some(on) = start
                     && let Err(e) = rf_win::dialogs::set_start_with_windows(&exe, on)
                 {
@@ -6641,24 +6632,20 @@ fn advanced(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         hybrid::switch_count(),
         t!("geçiş")
     );
-    let dfm_on = crate::DEFAULT_FM.load(std::sync::atomic::Ordering::Relaxed);
     let dialogs_on = crate::FILE_DIALOGS.load(std::sync::atomic::Ordering::Relaxed);
     // (only looks: the copy is made when the switch is turned on)
     let has_dll = std::env::current_exe().is_ok_and(|e| e.with_file_name(rf_win::dialog_reg::DLL_NAME).exists());
-    // while rustyfiles is the default file manager: archives can be given to it too (only the
+    // while folders open in rustyfiles: archives can be given to it too (only the
     // user can pick the default app, in Windows' own page)
     note_as(Sub::FilesArchives);
-    let archives = dfm_on.then(|| {
+    let archives = s.catch_explorer_windows.then(|| {
         card(
             p,
             L::FileArchive,
             t!("Arşivleri rustyfiles ile aç"),
             Some(t!("Zip, 7z, rar, tar için varsayılan uygulama Windows'ta seçilir. Açılan sayfada rustyfiles'ı varsayılan yapın.")),
             button("dfm-arch", p, t!("Varsayılan uygulamalar"), |_, _| {
-                let page = format!("ms-settings:defaultapps?registeredAppUser={}", rf_win::default_fm::APP_NAME);
-                if let Err(e) = rf_win::shell::open(std::path::Path::new(&page)) {
-                    log::warn!("default apps page: {e:#}");
-                }
+                std::thread::spawn(crate::suggest::open_default_apps);
             }),
         )
     });
@@ -6858,24 +6845,6 @@ fn advanced(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
     out.extend(vec![
         card(
             p,
-            L::AppWindow,
-            t!("Varsayılan dosya yöneticisi olarak ayarla"),
-            Some(t!("Klasörler, Win+E ve Dosya Gezgini'nin kendisi (aramadan ya da kısayolundan açılsa da) rustyfiles ile açılır. Yalnızca bu kullanıcı için; istediğiniz an geri alınır.")),
-            switch("dfm", p, dfm_on, move |window, _| {
-                let exe = std::env::current_exe().map(|e| rf_win::package::launch_path(&e).display().to_string()).unwrap_or_default();
-                std::thread::spawn(move || {
-                    let classes = rf_win::default_fm::CLASSES;
-                    let r = if dfm_on { rf_win::default_fm::disable(classes) } else { rf_win::default_fm::enable(&exe, classes) };
-                    if let Err(e) = r {
-                        log::warn!("default file manager: {e:#}");
-                    }
-                    crate::DEFAULT_FM.store(rf_win::default_fm::is_enabled(classes), std::sync::atomic::Ordering::Relaxed);
-                });
-                window.refresh();
-            }),
-        ),
-        card(
-            p,
             L::ExternalLink,
             t!("Explorer'da açılan klasör pencereleri"),
             Some(t!("Diskteki bir klasörü gösteren yeni bir Explorer penceresi, onu kim açmış olursa olsun (bir program ya da siz) kapanır ve aynı yer rustyfiles'ta açılır. Bu Bilgisayar ve Denetim Masası gibi disk dışı yerler Explorer'da kalır. rustyfiles çalışırken geçerlidir.")),
@@ -6935,7 +6904,7 @@ fn advanced(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         ));
     }
     // another program is the folder handler for this user (Discord, 2026-11-29: File Pilot's leftover entry, its program gone, made
-    // every folder answer "Application not found", and it also wins over the switch above): said, with a way to take its place
+    // every folder answer "Application not found"): said
     if let Some(other) = rf_win::default_fm::other_folder_handler(rf_win::default_fm::CLASSES) {
         let who = other.program.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| other.command.clone());
         let mut text = t!("{program} klasörleri açan program olarak kayıtlı: Windows klasörleri onunla açar, rustyfiles'ın varsayılan dosya yöneticisi ayarı geçerli olmaz.").replace("{program}", &who);
@@ -6943,20 +6912,7 @@ fn advanced(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
             text.push(' ');
             text.push_str(t!("Bu program artık bulunamıyor, bu yüzden klasörler açılmıyor olabilir (\"Uygulama bulunamadı\")."));
         }
-        let take = button("dfm-take-over", p, t!("Yine de rustyfiles kullansın"), |window, _| {
-            let exe = std::env::current_exe().map(|e| rf_win::package::launch_path(&e).display().to_string()).unwrap_or_default();
-            std::thread::spawn(move || {
-                let classes = rf_win::default_fm::CLASSES;
-                // (its values are kept and put back when the default file manager is turned off)
-                let r = rf_win::default_fm::enable(&exe, classes).and_then(|_| rf_win::default_fm::take_over_folders(&exe, classes));
-                if let Err(e) = r {
-                    log::warn!("default file manager, taking over: {e:#}");
-                }
-                crate::DEFAULT_FM.store(rf_win::default_fm::is_enabled(classes), std::sync::atomic::Ordering::Relaxed);
-            });
-            window.refresh();
-        });
-        out.push(card(p, L::TriangleAlert, t!("Klasörleri başka bir program açıyor"), Some(&text), take));
+        out.push(card(p, L::TriangleAlert, t!("Klasörleri başka bir program açıyor"), Some(&text), div().into_any_element()));
     }
     part_at(out.len(), Sub::FilesArchives);
     out.extend(archives);

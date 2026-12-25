@@ -2131,6 +2131,9 @@ pub struct Settings {
     /// administrator right or registry change is needed (off). Only while the add-on is installed; Windows' Task Manager is the way
     /// out when it fails to start.
     pub hypertask_key: bool,
+    /// Ctrl+Shift+Esc opens Qomra's own task manager while Qomra runs, caught by the keyboard layer: no administrator right and no
+    /// registry change (off; the setup's "Defaults" step turns it on).
+    pub qomra_task_key: bool,
     /// The snip (Win+Shift+S, the control centre's button, `--snip`) is the HyperSnip add-on's while it is installed. On: installing
     /// the add-on is the choice; the built-in snip stays for when it is switched off, removed, or fails to start.
     pub hypersnip_snip: bool,
@@ -2819,6 +2822,7 @@ impl Default for Settings {
             dock_show_desktop: false,
             dock_hypertask: false,
             hypertask_key: false,
+            qomra_task_key: false,
             hypersnip_snip: true,
             dock_clock_seconds: false,
             dock_clock_hide_date: false,

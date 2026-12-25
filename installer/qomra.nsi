@@ -134,6 +134,28 @@ FunctionEnd
   ${EndIf}
 !macroend
 
+; Windows lets go of an ended program's file a moment later, and an antivirus may be reading it: up to 20 seconds are given. A file
+; that stays in use stops the setup or the uninstall before it replaced or removed anything
+!macro WAIT_FOR_FILES
+  StrCpy $3 0
+  ${Do}
+    StrCpy $5 0
+    !insertmacro IN_USE "rustyfiles.exe"
+    !insertmacro IN_USE "rustyfiles-shellguard.exe"
+    !insertmacro IN_USE "argus.exe"
+    ${If} $5 = 0
+      ${ExitDo}
+    ${EndIf}
+    IntOp $3 $3 + 1
+    ${If} $3 > 80
+      MessageBox MB_OK|MB_ICONSTOP "$(busy)" /SD IDOK
+      SetErrorLevel 2
+      Abort
+    ${EndIf}
+    Sleep 250
+  ${Loop}
+!macroend
+
 Function .onInit
   ${IfNot} ${RunningX64}
   ${OrIfNot} ${AtLeastWin10}
@@ -164,26 +186,13 @@ Section
   SetOutPath "$INSTDIR"
   ${If} ${FileExists} "$INSTDIR\rustyfiles.exe"
     ExecWait '"$INSTDIR\rustyfiles.exe" --veloapp-obsolete ${VERSION}'
+  ${Else}
+    ; settings kept from an earlier install: the welcome and setup are for this one again
+    Delete "$APPDATA\Qomra\qamra-setup-seen"
+    Delete "$APPDATA\Qomra\qamra-setup-defaults"
   ${EndIf}
-  ; Windows lets go of an ended program's file a moment later, and an antivirus may be reading it: up to 20 seconds are given, and
-  ; no file is replaced before all three can be, so a Qomra of two versions is never left behind
-  StrCpy $3 0
-  ${Do}
-    StrCpy $5 0
-    !insertmacro IN_USE "rustyfiles.exe"
-    !insertmacro IN_USE "rustyfiles-shellguard.exe"
-    !insertmacro IN_USE "argus.exe"
-    ${If} $5 = 0
-      ${ExitDo}
-    ${EndIf}
-    IntOp $3 $3 + 1
-    ${If} $3 > 80
-      MessageBox MB_OK|MB_ICONSTOP "$(busy)" /SD IDOK
-      SetErrorLevel 2
-      Abort
-    ${EndIf}
-    Sleep 250
-  ${Loop}
+  ; (no file is replaced before all three can be, so a Qomra of two versions is never left behind)
+  !insertmacro WAIT_FOR_FILES
   ClearErrors
   SetOverwrite try
   File "${SOURCE}\rustyfiles.exe"
@@ -342,6 +351,39 @@ Function un.Registration
   SetRegView 32
 FunctionEnd
 
+; Windows' taskbar and its own auto-hide, for when the program that hid them and its guard cannot do it: an antivirus took them away
+Function un.Taskbar
+  ${For} $1 1 2
+    StrCpy $2 "Shell_TrayWnd"
+    ${If} $1 = 2
+      StrCpy $2 "Shell_SecondaryTrayWnd"
+    ${EndIf}
+    StrCpy $3 0
+    ${Do}
+      System::Call 'user32::FindWindowExW(p 0, p r3, w r2, p 0) p .r3'
+      ${If} $3 = 0
+        ${ExitDo}
+      ${EndIf}
+      ; (shown, not moved or brought to the front, and without waiting for Explorer)
+      System::Call 'user32::SetWindowPos(p r3, p 0, i 0, i 0, i 0, i 0, i 0x4057)'
+    ${Loop}
+  ${Next}
+  ; rf_win::taskbar_autohide noted the user's own value there; "1" is what is on now
+  ClearErrors
+  FileOpen $4 "$APPDATA\Qomra\taskbar-autohide-before" r
+  ${IfNot} ${Errors}
+    FileRead $4 $5 1
+    FileClose $4
+    ${If} $5 == "0"
+      System::Call '*(&l4, p 0, i 0, i 0, i 0, i 0, i 0, i 0, p 2) p .r6'
+      System::Call 'shell32::SHAppBarMessage(i 10, p r6)'
+      System::Free $6
+    ${EndIf}
+    Delete "$APPDATA\Qomra\taskbar-autohide-before"
+  ${EndIf}
+  ClearErrors
+FunctionEnd
+
 Section "Uninstall"
   SetShellVarContext current
   ; the task manager's service, its place as Windows' Task Manager and its start with Windows go first: only its program can undo them
@@ -367,8 +409,17 @@ Section "Uninstall"
     ${EndIf}
   ${EndIf}
   ; the programs end, Windows' taskbar comes back, and what Qomra registered or limited in Windows is undone
-  ExecWait '"$INSTDIR\rustyfiles.exe" --veloapp-uninstall ${VERSION}'
+  ${If} ${FileExists} "$INSTDIR\rustyfiles.exe"
+    ExecWait '"$INSTDIR\rustyfiles.exe" --veloapp-uninstall ${VERSION}'
+  ${Else}
+    ${If} ${FileExists} "$INSTDIR\rustyfiles-shellguard.exe"
+      ExecWait '"$INSTDIR\rustyfiles-shellguard.exe" --restore-taskbar'
+    ${EndIf}
+    Call un.Taskbar
+  ${EndIf}
   Call un.Registration
+  ; (one that runs as administrator could not be closed from here. The uninstaller and its entry stay, for another try)
+  !insertmacro WAIT_FOR_FILES
   Delete "$SMPROGRAMS\Qomra.lnk"
   Delete "$SMPROGRAMS\قمرة - رجّع شريط المهام.lnk"
   Delete "$SMPROGRAMS\Qomra - Bring the taskbar back.lnk"

@@ -220,7 +220,7 @@ fn with_administrator(id: &str, asked: Asked) -> (i32, bool) {
 }
 
 /// Ends the windows of this same program.
-fn close_windows() {
+pub(crate) fn close_windows() {
     let Ok(me) = std::env::current_exe() else { return };
     let me = me.to_string_lossy().to_lowercase();
     let mine = std::process::id();
