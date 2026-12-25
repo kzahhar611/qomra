@@ -610,6 +610,8 @@ pub(super) fn switch(id: &'static str, on: bool, p: &Palette) -> Stateful<Div> {
         .when(on, |d| d.bg(p.accent).justify_end())
         .cursor_pointer()
         .tab_index(0)
+        .role(Role::Switch)
+        .aria_toggled(if on { Toggled::True } else { Toggled::False })
         .child(div().size(px(14.)).rounded_full().bg(if on { p.accent_text } else { p.text_secondary }))
 }
 

@@ -26,6 +26,12 @@ fn seen_file() -> Option<PathBuf> {
     settings::app_dir().map(|d| d.join("qamra-setup-seen"))
 }
 
+/// Whether the setup will open by itself and never did before. (Reads a file: for the start of the program.)
+pub(super) fn first_time() -> bool {
+    let seen = seen_file().is_none_or(|f| f.exists());
+    !seen && opens(std::env::var("QAMRA_SETUP").ok().as_deref(), seen, std::env::var_os("GITHUB_ACTIONS").is_some())
+}
+
 /// Called with every files window that opens: shows the setup when this is the first start.
 pub(crate) fn offer(cx: &mut App) {
     static ASKED: AtomicBool = AtomicBool::new(false);
@@ -881,7 +887,7 @@ impl SetupView {
                 .id(id)
                 .when(known, |r| r.cursor_pointer().on_click(cx.listener(move |v, _, _, cx| flip(v, cx))))
                 .child(words(part_name(part), part_about(part), p))
-                .child(super::editor::switch(switch_id, on[part as usize], p).when(!known, |s| s.opacity(0.45)).on_click(cx.listener(move |v, _, _, cx| {
+                .child(super::editor::switch(switch_id, on[part as usize], p).aria_label(part_name(part)).when(!known, |s| s.opacity(0.45)).on_click(cx.listener(move |v, _, _, cx| {
                     // (the row would turn it back)
                     cx.stop_propagation();
                     flip(v, cx);

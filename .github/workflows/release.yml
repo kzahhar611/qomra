@@ -166,7 +166,7 @@ jobs:
         env:
           CARGO_PROFILE_DEV_DEBUG: 0
         run: |
-          cargo test --locked -p rf-win -p rf-core -p rf-settings -p rf-app --lib -- default_fm setup:: run_mode suggest keylayer winkey settings_reset installer steps::
+          cargo test --locked -p rf-win -p rf-core -p rf-settings -p rf-app --lib -- default_fm setup:: run_mode suggest keylayer winkey settings_reset installer steps:: diagnostic
   defaults-test:
     needs: [version, setup]
     if: needs.version.outputs.diagnostic == ''
