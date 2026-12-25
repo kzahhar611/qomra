@@ -349,9 +349,7 @@ impl KeyFeed for LowLevelHook {
             CALLBACK.with(|c| *c.borrow_mut() = Some(on_raw));
             TRACKER.with(|m| m.set(RawTracker::seeded(Mods::seeded(async_down(VK_LSHIFT), async_down(VK_RSHIFT), async_down(VK_LCONTROL), async_down(VK_RCONTROL)))));
             hook_thread_priority();
-            log::info!(target: rf_core::steps::TARGET, "keys: about to listen to the keyboard");
             let hook = unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook_proc), None, 0) };
-            log::info!(target: rf_core::steps::TARGET, "keys: listening to the keyboard ({})", if hook.is_ok() { "done" } else { "failed" });
             let hook = match hook {
                 Ok(h) => h,
                 Err(e) => {

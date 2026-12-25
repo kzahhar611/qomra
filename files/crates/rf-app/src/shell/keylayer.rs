@@ -682,7 +682,16 @@ fn apply(cx: &mut App, role: Role) {
     let (own_cc, own_notes) = cx.try_global::<Settings>().map_or((false, false), |s| (s.dock_own_control_centre, s.dock_own_notifications));
     let host = cx.global_mut::<KeysHost>();
     host.service.set_panels(role == Role::Dock && win && dock_enabled && own_cc, role == Role::Dock && win && dock_enabled && own_notes);
-    match host.service.set_wanted(win, alt) {
+    // (here and not beside the hook itself, whose file never logs)
+    let first = host.last_ready.is_empty();
+    if first {
+        log::info!(target: rf_core::steps::TARGET, "keys: about to listen to the keyboard");
+    }
+    let went = host.service.set_wanted(win, alt);
+    if first {
+        log::info!(target: rf_core::steps::TARGET, "keys: listening to the keyboard ({})", if went.is_ok() { "done" } else { "failed" });
+    }
+    match went {
         Ok(()) => {
             // the one line that says the layer is ready and what it does now (again when that changes, e.g. Explorer came back)
             let mut line = ready_line(win, alt, combos, host.log_only);
