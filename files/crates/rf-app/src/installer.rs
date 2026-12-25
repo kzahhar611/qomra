@@ -93,9 +93,9 @@ fn remember_dialogs_turned_off() {
 
 /// Everything rustyfiles changed in Windows goes back (settings in %APPDATA% stay).
 fn before_uninstall() {
-    let classes = rf_win::default_fm::CLASSES;
-    if rf_win::default_fm::is_enabled(classes) {
-        let _ = rf_win::default_fm::disable(classes);
+    // (each part by itself: something else may have undone only some of them)
+    if rf_win::default_fm::clean_up(rf_win::default_fm::CLASSES) {
+        log::info!("uninstall: folders open in Windows' File Explorer again");
     }
     let _ = rf_win::dialog_reg::disable(rf_win::dialog_reg::CLASSES);
     // "rustyfiles as the Windows shell": the next sign-in starts Explorer again, and so does this session when we were its shell

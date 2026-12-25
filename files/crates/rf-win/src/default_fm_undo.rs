@@ -44,9 +44,18 @@ pub fn unregister_app(classes_root: &str) {
         }
     }
     let root = software_root(classes_root);
-    let _ = CURRENT_USER.remove_tree(format!(r"{root}\rustyfiles"));
+    // (`Software\rustyfiles` belongs to the program Qomra is built on, which may be installed beside it)
+    let _ = CURRENT_USER.remove_tree(format!(r"{root}\Qomra\Capabilities"));
+    drop_when_empty(&format!(r"{root}\Qomra"));
     if let Ok(k) = CURRENT_USER.options().read().write().open(format!(r"{root}\RegisteredApplications")) {
         let _ = k.remove_value(APP_NAME);
+    }
+}
+
+fn drop_when_empty(path: &str) {
+    let empty = CURRENT_USER.open(path).is_ok_and(|k| k.keys().is_ok_and(|mut i| i.next().is_none()) && k.values().is_ok_and(|mut i| i.next().is_none()));
+    if empty {
+        let _ = CURRENT_USER.remove_tree(path);
     }
 }
 
@@ -151,6 +160,64 @@ pub fn give_back_folders(classes_root: &str) {
         }
     }
     let _ = CURRENT_USER.remove_tree(backup_key(classes_root));
+    drop_when_empty(&format!(r"{}\Qomra", software_root(classes_root)));
+}
+
+const FOLDER_OPEN: &str = r"Folder\shell\open";
+const FOLDER_EXPLORE: &str = r"Folder\shell\explore";
+
+/// Whether any of the verbs that make Qomra the file manager still names it. [`is_enabled`] looks at one of them, which says nothing
+/// about the others once something else has changed that one.
+pub fn any_verb_ours(classes_root: &str) -> bool {
+    let win_e = format!(r"{WIN_E_CLSID}\shell\opennewwindow");
+    [FOLDER_OPEN, FOLDER_EXPLORE, &win_e].into_iter().any(|v| ours(classes_root, v))
+        || SHELL_CLASS_VERBS.iter().any(|(clsid, _)| ours(classes_root, &format!(r"{clsid}\shell\open")))
+        || HANDLER_CLASSES.iter().any(|(class, ..)| ours(classes_root, &format!(r"{class}\shell\open")))
+}
+
+/// What is left of our `Folder\shell\open` when another program (an antivirus rolling a change back) took our command out of it: a key
+/// with no command, or Windows' own command beside our empty `DelegateExecute`. Both stand in front of Windows' working one.
+fn half_undone(classes_root: &str) -> bool {
+    match verb_command(classes_root, FOLDER_OPEN) {
+        None => true,
+        Some(c) if c.trim().is_empty() => true,
+        Some(c) => {
+            let c = c.trim().trim_matches('"').to_lowercase();
+            (c == r"%systemroot%\explorer.exe" || c.ends_with(r"\windows\explorer.exe"))
+                && CURRENT_USER.open(format!(r"{classes_root}\{FOLDER_OPEN}\command")).and_then(|k| k.get_string("DelegateExecute")).is_ok_and(|d| d.is_empty())
+        }
+    }
+}
+
+/// Takes away every trace of our registration, each by itself: what is there may be only a part of it. A verb that names another
+/// program stays. True when something of ours was there.
+pub fn clean_up(classes_root: &str) -> bool {
+    let verbs = any_verb_ours(classes_root);
+    let registered = CURRENT_USER.open(format!(r"{classes_root}\{PROGID}")).is_ok() || CURRENT_USER.open(backup_key(classes_root)).is_ok();
+    if verbs && let Ok(base) = CURRENT_USER.create(classes_root) {
+        if ours(classes_root, FOLDER_OPEN) || half_undone(classes_root) {
+            let _ = base.remove_tree(FOLDER_OPEN);
+        }
+        let win_e = format!(r"{WIN_E_CLSID}\shell\opennewwindow");
+        for verb in [FOLDER_EXPLORE.to_string(), win_e].into_iter().chain(SHELL_CLASS_VERBS.iter().map(|(clsid, _)| format!(r"{clsid}\shell\open"))) {
+            if ours(classes_root, &verb) {
+                let _ = base.remove_tree(&verb);
+            }
+        }
+    }
+    give_back_folders(classes_root);
+    // (with no values kept to give back, a command of ours still goes)
+    if let Ok(base) = CURRENT_USER.create(classes_root) {
+        for (class, ..) in HANDLER_CLASSES {
+            let verb = format!(r"{class}\shell\open");
+            if ours(classes_root, &verb) {
+                let _ = base.remove_tree(&verb);
+            }
+        }
+    }
+    let archives = remove_archive_verbs(classes_root);
+    unregister_app(classes_root);
+    verbs || registered || archives
 }
 
 /// Removes our overrides (the system defaults under HKLM take over again), and gives another program's folder handler back when we

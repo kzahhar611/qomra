@@ -1,6 +1,7 @@
 ; Qomra's setup: for the signed-in user only, no administrator. Built by .github/workflows/build.yml from the folder of the build.
 ;   makensis -DVERSION=0.1.0 -DNUMERIC=0.1.0.0 -DSOURCE=out -DOUTPUT=Qomra-setup.exe installer/qomra.nsi
-; The programs themselves undo what they changed in Windows (--veloapp-uninstall, --veloapp-obsolete); this script only calls them.
+; The programs themselves undo what they changed in Windows (--veloapp-uninstall, --veloapp-obsolete); this script calls them, and
+; removes the folder registration itself when they are gone (an antivirus may have taken them).
 Unicode true
 ManifestDPIAware true
 ManifestSupportedOS all
@@ -66,6 +67,8 @@ VIAddVersionKey /LANG=0 "ProductVersion" "${VERSION}"
 !endif
 LangString stays ${LANG_ARABIC} "مدير المهام مركّب خدمة في Windows، وما اتشالتش. وافق على طلب صلاحيات المسؤول وجرّب تاني."
 LangString stays ${LANG_ENGLISH} "The task manager's Windows service was not removed. Allow the administrator request and try again."
+LangString missing ${LANG_ARABIC} "ملف مدير المهام مش موجود، ولسه ليه أثر في Windows محتاج الملف ده عشان يتشال. ثبّت قمرة تاني وبعدين شيلها."
+LangString missing ${LANG_ENGLISH} "The task manager's program is missing, and it is needed to remove what it set up in Windows. Install Qomra again, then remove it."
 LangString welcome ${LANG_ARABIC} "أهلًا بيك في قمرة"
 LangString welcome ${LANG_ENGLISH} "Welcome to Qomra"
 LangString about ${LANG_ARABIC} "هنثبّت مدير الملفات ومدير المهام وكل أدوات قمرة لحسابك على الجهاز ده.$\r$\n$\r$\nمش محتاجة صلاحيات مسؤول، ومش هتغيّر أيقونات Windows ولا الثيم ولا البرامج الافتراضية. ولو قمرة مفتوحة هنقفلها ونحدّثها.${TRIAL_AR}"
@@ -260,6 +263,75 @@ Function un.AskSettings
   StrCpy $Settings 1
 FunctionEnd
 
+; Removes a verb of the user's classes when its command starts our program. $6 is that program in quotes, $7 its length, $8 becomes 1
+!macro UNDO_VERB VERB
+  ReadRegStr $2 HKCU "Software\Classes\${VERB}\command" ""
+  StrCpy $3 $2 $7
+  ${If} $3 == $6
+    DeleteRegKey HKCU "Software\Classes\${VERB}"
+    StrCpy $8 1
+  ${EndIf}
+!macroend
+!macro UNDO_TYPE EXT
+  DeleteRegValue HKCU "Software\Classes\${EXT}\OpenWithProgids" "Qomra.Archive"
+!macroend
+
+; What rf_win::default_fm_undo::clean_up does, for when rustyfiles.exe is gone or was stopped before its end
+Function un.Registration
+  ; (32-bit programs are shown another CLSID key)
+  SetRegView 64
+  StrCpy $6 '"$INSTDIR\rustyfiles.exe"'
+  StrLen $7 $6
+  StrCpy $8 0
+  !insertmacro UNDO_VERB "Folder\shell\open"
+  !insertmacro UNDO_VERB "Folder\shell\explore"
+  !insertmacro UNDO_VERB "CLSID\{52205fd8-5dfb-447d-801a-d0b52f2e83e1}\shell\opennewwindow"
+  !insertmacro UNDO_VERB "CLSID\{645FF040-5081-101B-9F08-00AA002F954E}\shell\open"
+  !insertmacro UNDO_VERB "CLSID\{20D04FE0-3AEA-1069-A2D8-08002B30309D}\shell\open"
+  !insertmacro UNDO_VERB "Directory\shell\open"
+  !insertmacro UNDO_VERB "Drive\shell\open"
+  ; Explorer's command beside our empty DelegateExecute: half of an undo, which stands in front of Windows' own
+  ${If} $8 = 1
+    ReadRegStr $2 HKCU "Software\Classes\Folder\shell\open\command" ""
+    ClearErrors
+    ReadRegStr $3 HKCU "Software\Classes\Folder\shell\open\command" "DelegateExecute"
+    ${IfNot} ${Errors}
+    ${AndIf} $3 == ""
+      ${If} $2 == "%SystemRoot%\Explorer.exe"
+      ${OrIf} $2 == "$WINDIR\Explorer.exe"
+      ${OrIf} $2 == ""
+        DeleteRegKey HKCU "Software\Classes\Folder\shell\open"
+      ${EndIf}
+    ${EndIf}
+  ${EndIf}
+  DeleteRegKey HKCU "Software\Classes\Qomra.Archive"
+  !insertmacro UNDO_TYPE ".zip"
+  !insertmacro UNDO_TYPE ".7z"
+  !insertmacro UNDO_TYPE ".rar"
+  !insertmacro UNDO_TYPE ".tar"
+  !insertmacro UNDO_TYPE ".tgz"
+  !insertmacro UNDO_TYPE ".txz"
+  !insertmacro UNDO_TYPE ".tzst"
+  !insertmacro UNDO_TYPE ".tbz2"
+  !insertmacro UNDO_TYPE ".tbz"
+  !insertmacro UNDO_TYPE ".gz"
+  !insertmacro UNDO_TYPE ".bz2"
+  !insertmacro UNDO_TYPE ".xz"
+  !insertmacro UNDO_TYPE ".zst"
+  DeleteRegValue HKCU "Software\RegisteredApplications" "Qomra"
+  DeleteRegKey HKCU "Software\Qomra\Capabilities"
+  DeleteRegKey /ifempty HKCU "Software\Qomra"
+  ; the start with Windows, of either program
+  ReadRegStr $2 HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "Qomra"
+  StrLen $7 '"$INSTDIR\'
+  StrCpy $3 $2 $7
+  ${If} $3 == '"$INSTDIR\'
+    DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "Qomra"
+  ${EndIf}
+  ClearErrors
+  SetRegView 32
+FunctionEnd
+
 Section "Uninstall"
   SetShellVarContext current
   ; the task manager's service, its place as Windows' Task Manager and its start with Windows go first: only its program can undo them
@@ -272,9 +344,21 @@ Section "Uninstall"
       SetErrorLevel 2
       Abort
     ${EndIf}
+  ${Else}
+    ; without it a service that is still there cannot be taken back, and removing the rest would hide that
+    SetRegView 64
+    ClearErrors
+    ReadRegStr $2 HKLM "SYSTEM\CurrentControlSet\Services\QomraPrivileged" "ImagePath"
+    SetRegView 32
+    ${IfNot} ${Errors}
+      MessageBox MB_OK|MB_ICONSTOP "$(missing)" /SD IDOK
+      SetErrorLevel 2
+      Abort
+    ${EndIf}
   ${EndIf}
   ; the programs end, Windows' taskbar comes back, and what Qomra registered or limited in Windows is undone
   ExecWait '"$INSTDIR\rustyfiles.exe" --veloapp-uninstall ${VERSION}'
+  Call un.Registration
   Delete "$SMPROGRAMS\Qomra.lnk"
   Delete "$SMPROGRAMS\قمرة - رجّع شريط المهام.lnk"
   Delete "$SMPROGRAMS\Qomra - Bring the taskbar back.lnk"

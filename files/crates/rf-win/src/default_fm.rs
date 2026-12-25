@@ -95,23 +95,16 @@ fn app_registered(exe: &str, classes_root: &str) -> bool {
 
 
 /// Brings an older registration up to date. The archive app registration is added and the old
-/// archive verb overrides go and a missing shell class verb is written (issue 2577). A verb
-/// that another program wrote stays. True when it changed something.
+/// archive verb overrides go. A registration or a verb that is missing was taken away by someone and is not
+/// written again: every version of Qomra writes them all. True when it changed something.
 pub fn add_archives(exe: &str, classes_root: &str) -> bool {
     if !is_enabled(classes_root) {
         return false;
     }
     let removed = remove_archive_verbs(classes_root);
-    let added = !app_registered(exe, classes_root) && register_app(exe, classes_root).is_ok();
-    let mut class_verbs = false;
-    if let Ok(base) = CURRENT_USER.create(classes_root) {
-        for (clsid, shell_name) in SHELL_CLASS_VERBS {
-            if verb_command(classes_root, &format!(r"{clsid}\shell\open")).is_none_or(|c| c.trim().is_empty()) {
-                class_verbs |= set_shell_class_verb(&base, exe, clsid, shell_name).is_ok();
-            }
-        }
-    }
-    removed || added || class_verbs
+    let there = CURRENT_USER.open(format!(r"{classes_root}\{PROGID}")).is_ok();
+    let added = there && !app_registered(exe, classes_root) && register_app(exe, classes_root).is_ok();
+    removed || added
 }
 
 /// Another program's folder handler (Discord, 2026-11-29: File Pilot's `Directory\shell\open`, left pointing at an exe that was
@@ -189,24 +182,35 @@ pub fn registered_exe(classes_root: &str) -> Option<std::path::PathBuf> {
     crate::ours::is_ours(exe).then(|| exe.into())
 }
 
+/// What [`heal`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Healed {
+    Nothing,
+    /// The registered program was gone (moved, rebuilt elsewhere): the registration names this one now.
+    Pointed,
+    /// Something else took folders back from us: the rest of our registration was removed.
+    Withdrew,
+}
+
 /// While we are the default, a registered exe that no longer exists (moved, rebuilt elsewhere,
 /// its folder cleaned) would leave Windows unable to open any folder: point it at `current`.
-/// Returns true when it re-registered.
 ///
-/// Also a registration that lost its `open` verb while its `explore` verb is still ours (issue 97: on a reporter's PC `Folder\shell\open`
-/// was an empty key, so "Show in folder" from a browser went to Explorer, or to nothing, while every other folder opened here): it is
-/// written again whole.
-pub fn heal(current: &str, classes_root: &str) -> bool {
+/// When `Folder\shell\open` no longer names us while other verbs do, something else changed it: the user, another file manager, or an
+/// antivirus that rolled us back. That is never written over. The original wrote the whole registration again here (its issue 97), and
+/// on 2026-12-25 it did so half a minute after Kaspersky had undone it. What is left of ours goes instead, so that every folder opens
+/// one way again, and the user can turn it on again from Home's quick setup or Settings.
+pub fn heal(current: &str, classes_root: &str) -> Healed {
     if !std::path::Path::new(current).exists() {
-        return false;
+        return Healed::Nothing;
     }
     match registered_exe(classes_root) {
-        Some(old) if !old.exists() => enable(current, classes_root).is_ok(),
-        Some(_) => false,
-        None if verb_command(classes_root, r"Folder\shell\explore").is_some_and(|c| crate::ours::is_ours(&c)) => {
-            enable(current, classes_root).is_ok()
+        Some(old) if !old.exists() && enable(current, classes_root).is_ok() => Healed::Pointed,
+        Some(_) => Healed::Nothing,
+        None if any_verb_ours(classes_root) => {
+            clean_up(classes_root);
+            Healed::Withdrew
         }
-        None => false,
+        None => Healed::Nothing,
     }
 }
 
@@ -391,23 +395,13 @@ mod tests {
         assert!(add_archives(r"C:\Qomra\rustyfiles.exe", &root));
         assert!(!ours(&root, ARCHIVE_VERBS[1]));
         assert!(!add_archives(r"C:\Qomra\rustyfiles.exe", &root)); // nothing left to do
-        // an older registration with no shell class verbs gains them (issue 2577)
+        // what someone took away is not written again
         let _ = base.remove_tree(format!(r"{RECYCLE_BIN_CLSID}\shell\open"));
-        let _ = base.remove_tree(format!(r"{THIS_PC_CLSID}\shell\open"));
-        assert!(add_archives(r"C:\Qomra\rustyfiles.exe", &root));
-        assert!(ours(&root, &format!(r"{RECYCLE_BIN_CLSID}\shell\open")));
-        assert!(ours(&root, &format!(r"{THIS_PC_CLSID}\shell\open")));
-        assert!(!add_archives(r"C:\Qomra\rustyfiles.exe", &root)); // nothing left to do
-        // the open verb lost while the explore verb is ours: written again whole (issue 97)
-        let _ = base.remove_tree(r"Folder\shell\open\command");
-        assert!(!is_enabled(&root));
-        let home = std::env::temp_dir().join(format!("rf-heal-verb-{}", std::process::id())).join(crate::ours::HOME);
-        std::fs::create_dir_all(&home).unwrap();
-        let there = home.join("rustyfiles.exe");
-        std::fs::write(&there, b"x").unwrap();
-        assert!(heal(&there.display().to_string(), &root));
-        let _ = std::fs::remove_dir_all(home.parent().unwrap());
-        assert!(is_enabled(&root));
+        let _ = base.remove_tree(PROGID);
+        assert!(!add_archives(r"C:\Qomra\rustyfiles.exe", &root));
+        assert!(!ours(&root, &format!(r"{RECYCLE_BIN_CLSID}\shell\open")));
+        assert!(CURRENT_USER.open(format!(r"{root}\{PROGID}")).is_err());
+        enable(r"C:\Qomra\rustyfiles.exe", &root).unwrap();
         disable(&root).unwrap();
         assert!(!is_enabled(&root));
         assert_eq!(verb_command(&root, &format!(r"{RECYCLE_BIN_CLSID}\shell\open")), None);
@@ -465,11 +459,65 @@ mod tests {
         std::fs::create_dir_all(&home).unwrap();
         let fake = home.join("rustyfiles.exe");
         std::fs::copy(&me, &fake).unwrap();
-        assert!(heal(&fake.display().to_string(), &root));
+        assert_eq!(heal(&fake.display().to_string(), &root), Healed::Pointed);
         assert_eq!(registered_exe(&root), Some(fake.clone()));
-        assert!(!heal(&fake.display().to_string(), &root)); // already fine
+        assert_eq!(heal(&fake.display().to_string(), &root), Healed::Nothing); // already fine
         let _ = CURRENT_USER.remove_tree(format!(r"Software\rustyfiles-heal-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(home.parent().unwrap());
+    }
+
+    /// 2026-12-25, beta.2 on the owner's PC: Kaspersky put Explorer's command in `Folder\shell\open` and left the rest, and the next
+    /// start wrote the registration again.
+    #[test]
+    fn a_registration_something_else_undid_is_not_written_again() {
+        let software = format!(r"Software\rustyfiles-test-undone-{}", std::process::id());
+        let root = format!(r"{software}\Classes");
+        let me = std::env::current_exe().unwrap().display().to_string();
+        let open = r"Folder\shell\open";
+        let traces = || any_verb_ours(&root) || CURRENT_USER.open(format!(r"{root}\{PROGID}")).is_ok() || CURRENT_USER.open(format!(r"{software}\Qomra")).is_ok();
+        for left in [Some(r"%SystemRoot%\Explorer.exe"), Some(""), None] {
+            enable(r"C:\Qomra\rustyfiles.exe", &root).unwrap();
+            let base = CURRENT_USER.create(&root).unwrap();
+            match left {
+                Some(c) => set_command(&base, &format!(r"{open}\command"), c).unwrap(),
+                None => base.remove_tree(format!(r"{open}\command")).unwrap(),
+            }
+            assert_eq!(heal(&me, &root), Healed::Withdrew, "{left:?}");
+            assert!(!traces(), "{left:?}: nothing of ours is left");
+            assert!(CURRENT_USER.open(format!(r"{root}\{open}")).is_err(), "{left:?}: Windows' own verb is no longer covered");
+            assert_eq!(heal(&me, &root), Healed::Nothing, "{left:?}: once");
+        }
+        // another file manager took folders over: its command stays, ours go
+        enable(r"C:\Qomra\rustyfiles.exe", &root).unwrap();
+        let theirs = r#""C:\other\other.exe" "%1""#;
+        set_command(&CURRENT_USER.create(&root).unwrap(), &format!(r"{open}\command"), theirs).unwrap();
+        assert_eq!(heal(&me, &root), Healed::Withdrew);
+        assert!(!traces());
+        assert_eq!(verb_command(&root, open).as_deref(), Some(theirs));
+        let _ = CURRENT_USER.remove_tree(software);
+    }
+
+    #[test]
+    fn the_uninstall_removes_what_is_left_and_nothing_of_the_original() {
+        let software = format!(r"Software\rustyfiles-test-left-{}", std::process::id());
+        let root = format!(r"{software}\Classes");
+        CURRENT_USER.create(format!(r"{software}\rustyfiles\Capabilities")).unwrap().set_string("ApplicationName", "rustyfiles").unwrap();
+        assert!(!clean_up(&root), "nothing of ours");
+        // each verb alone, as a partial undo leaves it
+        let verbs = [r"Folder\shell\explore".to_string(), format!(r"{WIN_E_CLSID}\shell\opennewwindow"), format!(r"{RECYCLE_BIN_CLSID}\shell\open"), format!(r"{THIS_PC_CLSID}\shell\open"), r"Directory\shell\open".to_string()];
+        for verb in &verbs {
+            set_command(&CURRENT_USER.create(&root).unwrap(), &format!(r"{verb}\command"), r#""C:\Qomra\rustyfiles.exe" "%1""#).unwrap();
+            assert!(!is_enabled(&root));
+            assert!(clean_up(&root), "{verb}");
+            assert!(verb_command(&root, verb).is_none(), "{verb}");
+        }
+        // the original's own registration, with nothing of ours on it
+        let theirs = r#""C:\Users\Me\AppData\Local\rustyfiles\current\rustyfiles.exe" "%1""#;
+        set_command(&CURRENT_USER.create(&root).unwrap(), r"Folder\shell\open\command", theirs).unwrap();
+        clean_up(&root);
+        assert_eq!(verb_command(&root, r"Folder\shell\open").as_deref(), Some(theirs));
+        assert!(CURRENT_USER.open(format!(r"{software}\rustyfiles\Capabilities")).is_ok());
+        let _ = CURRENT_USER.remove_tree(software);
     }
 
     #[test]

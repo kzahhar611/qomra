@@ -142,8 +142,30 @@ jobs:
           path: shots
           if-no-files-found: warn
           retention-days: 14
+  defaults-test:
+    needs: setup
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: qomra-setup
+          path: setup
+      - name: Apply the Defaults step, undo a part of it, and remove Qomra
+        shell: pwsh
+        run: ./scripts/defaults-test.ps1 -Setup (Get-Item setup/*.exe).FullName -Shots shots
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: defaults-shots
+          path: shots
+          if-no-files-found: warn
+          retention-days: 14
   draft:
-    needs: [version, install-test, update-test]
+    needs: [version, install-test, update-test, defaults-test]
     if: github.ref_type == 'tag'
     runs-on: ubuntu-latest
     timeout-minutes: 5

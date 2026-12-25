@@ -1499,11 +1499,13 @@ pub fn main() {
             crate::workspace::sweep_old_drops(&std::env::temp_dir());
         }
         // default file manager whose registered exe vanished (moved / rebuilt elsewhere):
-        // re-point it here, or Windows can't open any folder. Not from test instances.
+        // re-point it here, or Windows can't open any folder. One that something else undid stays undone. Not from test instances.
         if registers {
             if let Ok(me) = std::env::current_exe().map(|e| rf_win::package::launch_path(&e)) {
-                if rf_win::default_fm::heal(&me.display().to_string(), rf_win::default_fm::CLASSES) {
-                    log::warn!("default file manager re-registered to {}", me.display());
+                match rf_win::default_fm::heal(&me.display().to_string(), rf_win::default_fm::CLASSES) {
+                    rf_win::default_fm::Healed::Pointed => log::warn!("default file manager: its program had moved, registered {}", me.display()),
+                    rf_win::default_fm::Healed::Withdrew => log::warn!("default file manager: something else changed the registration, the rest of it was removed"),
+                    rf_win::default_fm::Healed::Nothing => {}
                 }
                 if rf_win::default_fm::add_archives(&me.display().to_string(), rf_win::default_fm::CLASSES) {
                     log::warn!("default file manager: archive registration updated");
