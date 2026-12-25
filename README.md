@@ -23,7 +23,7 @@
 ### التثبيت
 نزّل `Qomra-<version>-setup.exe` من صفحة الإصدارات، وقارن [بصمة SHA-256](https://qomraos.app/security). الملف لسه من غير توقيع رقمي، فـ Windows ممكن يعرض تحذير SmartScreen.
 
-**التوقيع الرقمي:** قدّمنا على توقيع رقمي مجاني من [SignPath.io](https://signpath.io)، بشهادة من [SignPath Foundation](https://signpath.org). الإصدارات لسه من غير توقيع؛ قارن بصمة SHA-256 قبل ما تشغّل أي ملف. كل إصدار بيتبني بـ GitHub Actions من الكود المفتوح وبيتراجع يدويًا.
+**التوقيع الرقمي:** الإصدارات لسه من غير توقيع؛ قارن بصمة SHA-256 قبل ما تشغّل أي ملف. كل إصدار بيتبني بـ GitHub Actions من الكود المفتوح وبيتراجع يدويًا.
 
 </div>
 
@@ -34,7 +34,7 @@ Qomra is one free and open source app for 64-bit Windows 10 and 11, in Arabic an
 
 Download `Qomra-<version>-setup.exe` from the releases page and compare its SHA-256 fingerprint. It is not code signed yet, so Windows SmartScreen may show a warning.
 
-**Code signing policy.** We have applied for free code signing provided by [SignPath.io](https://signpath.io), certificate by [SignPath Foundation](https://signpath.org). Releases are not signed yet; compare the SHA-256 fingerprint before you run one. Every release is built by GitHub Actions from the public source and approved by hand.
+**Code signing policy.** Releases are not signed yet; compare the SHA-256 fingerprint before you run one. Every release is built by GitHub Actions from the public source and approved by hand.
 
 | | |
 |---|---|
