@@ -141,7 +141,8 @@ fn stop_all_of_us() {
     let running = |guards: bool| {
         let mut all = rf_win::folder_procs::running_in(&dir);
         all.retain(|(pid, exe)| {
-            *pid != std::process::id() && (guards || !exe.file_name().is_some_and(|n| n.eq_ignore_ascii_case(rf_win::shell_switch::GUARD_FILE)))
+            // (nor the uninstaller that waits for this, when it runs from here and not from its copy in the temporary folder)
+            *pid != std::process::id() && !exe.file_name().is_some_and(|n| n.eq_ignore_ascii_case("uninstall.exe")) && (guards || !exe.file_name().is_some_and(|n| n.eq_ignore_ascii_case(rf_win::shell_switch::GUARD_FILE)))
         });
         all
     };

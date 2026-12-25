@@ -1,7 +1,7 @@
 # Applies the "Defaults" step of the setup on the build machine as a person does it: folders, Win+E and Ctrl+Shift+Esc open in Qomra
 # with nothing registered in Windows for it. What an older version registered, whole or half undone by an antivirus, is taken back,
 # and an uninstall leaves nothing.
-# What it does not cover: an antivirus itself, Windows' administrator question (the build machine has none), and the sensor driver.
+# What it does not cover: Ctrl+Shift+Esc pressed on a real keyboard, an antivirus itself, Windows' administrator question (the build machine has none), and the sensor driver.
 param([string]$Setup, [string]$Shots)
 $ErrorActionPreference = 'Stop'
 if (-not $env:GITHUB_ACTIONS) { throw 'only for the build machine: it replaces the task manager and the file manager' }
@@ -94,13 +94,23 @@ try {
     Check "$log`: and Explorer's window is gone" (Until 10 { [U]::Explorers() -le $before })
     [U]::Keys(0x5B, 0x45); Check "$log`: Win+E opens Qomra" (Until 15 { Said $log 'win+e: opened a file window' }); Start-Sleep 2; Shot "$log-win-e"
     Check "$log`: Win+E opens no Explorer window" ([U]::Explorers() -le $before)
-    [U]::Keys(0x11, 0x10, 0x1B); Check "$log`: Ctrl+Shift+Esc opens Qomra's task manager" (Until 20 { @(Mine | Where-Object Name -eq 'argus').Count })
-    Check "$log`: in front" (Until 20 { $f = [U]::Front(); @(Mine | Where-Object { $_.Name -eq 'argus' -and $_.Id -eq $f }).Count }); Shot "$log-tasks"
-    Check "$log`: and not Windows'" (-not (Get-Process Taskmgr -ErrorAction SilentlyContinue))
+    # (the layer leaves a Ctrl+Shift+Esc that a program sent to Windows, on purpose, so the chord itself is tried by hand on a real PC)
+    Check "$log`: Ctrl+Shift+Esc is taken for Qomra's task manager" (Said $log 'Ctrl+Shift+Esc opens our task manager')
   }
   Works 'defaults-setup'
   Stop-Qomra; $p = Start-Qomra 'defaults-reopen'; Start-Sleep 20
   Check 'Qomra opens again after the step' (-not $p.HasExited); Check 'its programs are all there' (Files); Works 'defaults-reopen'
+
+  # the step as it looks the first time, in both languages, light and dark, at the size it was drawn in (for the comparison with the design)
+  try { Set-DisplayResolution -Width 1920 -Height 1080 -Force -ErrorAction Stop | Out-Null } catch { "  the screen stays as it is: $_" }
+  Stop-Qomra; $kept = Get-Content $settings; $env:QAMRA_SETUP = '1'
+  foreach ($l in 'en', 'ar') { foreach ($t in 'light', 'dark') {
+    Remove-Item "$env:APPDATA\Qomra\qamra-setup-defaults" -ErrorAction SilentlyContinue
+    $off = 'language', 'theme', 'catch_explorer_windows', 'qomra_task_key'
+    @("language = `"$l`"", "theme = `"$t`"") + ($kept | Where-Object { $o = ($_ -split ' = ')[0]; $o -notin $off }) | Set-Content $settings
+    $p = Start-Qomra "look-$l-$t"; Start-Sleep 10; for ($i = 1; $i -le 4; $i++) { Next $p; Start-Sleep 5 }; Shot "look-$l-$t"; Stop-Qomra
+  } }
+  $env:QAMRA_SETUP = '0'; $kept | Set-Content $settings
 
   # what an older version left goes at the next start, and whoever had it keeps folders in Qomra
   foreach ($old in 'whole', 'half undone') {
