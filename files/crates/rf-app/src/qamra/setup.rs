@@ -1,4 +1,4 @@
-//! The welcome and setup (SC-01 to SC-07), in a window of its own, once on the first start and again from Settings. Every step can be
+//! The welcome and setup (SC-01 to SC-08), in a window of its own, once on the first start and again from Settings. Every step can be
 //! skipped, and going through without choosing anything changes nothing. The icons and the company theme are the look page's own
 //! ([`super::look`]), linking an account is the assistant's ([`super::assistant`]).
 
@@ -10,7 +10,7 @@ use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use qamra_assistant::provider::{Provider, Way};
-use rf_core::qamra::setup::{Flow, Looked, Mark, Said, Step, Verdict, opens};
+use rf_core::qamra::setup::{Flow, Looked, Mark, Part, Parts, Said, Step, Verdict, opens};
 use rf_core::qamra::{Page, setup, tr};
 
 use super::cleaning::parts::{Look, badge, button, check, sub, title, words};
@@ -63,6 +63,7 @@ pub fn open(cx: &mut App) {
                 wanted: None,
                 looked: Looked::default(),
                 asked: 0,
+                defaults: Defaults::default(),
             })
             .into()
         },
@@ -81,6 +82,78 @@ struct SetupView {
     looked: Looked,
     /// Counts the looks at the PC: an answer to an older one is dropped.
     asked: u64,
+    defaults: Defaults,
+}
+
+/// The "Defaults" step (SC-08). Nothing changes before "Continue".
+#[derive(Default)]
+struct Defaults {
+    /// What the switches stand at; `None` until it is known what is on.
+    wanted: Option<Parts>,
+    now: Parts,
+    /// What "Continue" set out to do, with what became of each; empty while choosing.
+    doing: Vec<(Part, bool, Fate)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fate {
+    Waiting,
+    Done,
+    Declined,
+    Failed,
+}
+
+impl Defaults {
+    fn busy(&self) -> bool {
+        self.doing.iter().any(|(_, _, f)| *f == Fate::Waiting)
+    }
+}
+
+/// There once "Continue" was pressed on the "Defaults" step.
+fn defaults_file() -> Option<PathBuf> {
+    settings::app_dir().map(|d| d.join("qamra-setup-defaults"))
+}
+
+/// What each part is called.
+fn part_name(part: Part) -> &'static str {
+    match part {
+        Part::Files => tr("افتح الفولدرات في قمرة بدل Windows", "Open folders in Qomra instead of File Explorer"),
+        Part::Tasks => tr("افتح مدير مهام قمرة بدل بتاع Windows", "Open Qomra's task manager instead of Windows'"),
+        Part::Sensors => tr("اقرا حرارة المعالج واستهلاكه", "Read processor temperature and power"),
+        Part::Admin => tr("شغّله دايمًا بصلاحيات المسؤول", "Always run it as administrator"),
+        Part::Autostart => tr("ابدأه مع Windows", "Start it with Windows"),
+    }
+}
+
+/// The line under it while choosing.
+fn part_about(part: Part) -> &'static str {
+    match part {
+        Part::Files => tr("بيشمل Win+E وسلة المهملات، وتقدر ترجّعه من الإعدادات", "Includes Win+E and the Recycle Bin. You can switch back in Settings"),
+        Part::Tasks => tr(
+            "مع Ctrl+Shift+Esc. بيثبّت خدمة قمرة، فشغّله لو الحساب ده بتاعك لوحدك",
+            "With Ctrl+Shift+Esc. Installs Qomra's service, so use it on an account only you use",
+        ),
+        Part::Sensors => tr("محتاج خدمة قمرة، وبيثبّت برنامج التشغيل PawnIO", "Needs Qomra's service and installs the PawnIO driver"),
+        Part::Admin => tr("عشان يوصل للبرامج اللي Windows بيحميها", "So it can manage programs Windows protects"),
+        Part::Autostart => tr("في الخلفية من غير نافذة", "In the background, without a window"),
+    }
+}
+
+/// The line under it once "Continue" was pressed.
+fn part_fate(part: Part, on: bool, fate: Fate) -> &'static str {
+    match (fate, part) {
+        (Fate::Waiting, Part::Autostart) => tr("بنجهّزه", "Setting it up"),
+        (Fate::Waiting, _) => tr("مستنيين موافقتك في نافذة Windows", "Waiting for your approval in the Windows prompt"),
+        (Fate::Done, _) if !on => tr("رجع زي ما كان", "Back to how it was"),
+        (Fate::Done, Part::Files) => tr("بقت بتفتح في قمرة", "They now open in Qomra"),
+        (Fate::Done, Part::Tasks) => tr("بقى مدير مهام قمرة هو اللي بيفتح", "Qomra's task manager now opens"),
+        (Fate::Done, Part::Sensors) => tr("بقت بتظهر في مدير المهام", "Now shown in the task manager"),
+        (Fate::Done, Part::Admin) => tr("من المرة الجاية اللي يفتح فيها", "From the next time it opens"),
+        (Fate::Done, Part::Autostart) => tr("من المرة الجاية اللي تدخل فيها على Windows", "From your next sign-in"),
+        (Fate::Declined, Part::Tasks) if on => tr("الموافقة اترفضت، فمدير مهام Windows لسه بيفتح", "Approval was declined, so Windows' Task Manager still opens"),
+        (Fate::Declined, _) => tr("الموافقة اترفضت، ففضل زي ما كان", "Approval was declined, so it stayed as it was"),
+        (Fate::Failed, _) => tr("Windows ما كمّلهاش، ففضل زي ما كان", "Windows could not finish it, so it stayed as it was"),
+    }
 }
 
 fn step_name(s: Step) -> &'static str {
@@ -90,6 +163,7 @@ fn step_name(s: Step) -> &'static str {
         Step::Check => tr("فحص الجهاز", "PC check"),
         Step::Assistant => tr("المساعد", "Assistant"),
         Step::Connect => tr("الربط", "Connect"),
+        Step::Defaults => tr("الافتراضي", "Defaults"),
         Step::Ready => tr("جاهز", "Ready"),
     }
 }
@@ -101,11 +175,6 @@ fn windows_settings(page: &'static str) {
             log::warn!("setup: {page} did not open: {e}");
         }
     });
-}
-
-/// Whether the other program Qomra is made of is where `qamra_tasks` starts it from.
-fn task_manager_there() -> bool {
-    std::env::var_os("QAMRA_TASK_MANAGER").filter(|v| !v.is_empty()).is_some_and(|p| PathBuf::from(p).is_file())
 }
 
 /// Windows' build and the free bytes of the disk that holds Qomra's data.
@@ -178,9 +247,100 @@ impl SetupView {
                 });
                 self.assistant = Some((v, sub));
             }
+            Step::Defaults => self.look_at_defaults(cx),
             _ => {}
         }
         cx.notify();
+    }
+
+    /// Learns what is on already. The switches wait for it: one that stands wrong would change what nobody asked to change.
+    fn look_at_defaults(&mut self, cx: &mut Context<Self>) {
+        self.defaults = Defaults::default();
+        cx.spawn(async move |this, cx| {
+            let (first_time, now) = cx
+                .background_executor()
+                .spawn(async {
+                    let mut now = crate::qamra_tasks::set_up(&[]).map_or(Parts::default(), |(on, _)| on);
+                    now[Part::Files as usize] = rf_win::default_fm::is_enabled(rf_win::default_fm::CLASSES);
+                    (defaults_file().is_none_or(|f| !f.exists()), now)
+                })
+                .await;
+            let _ = this.update(cx, |v: &mut SetupView, cx| {
+                v.defaults.now = now;
+                v.defaults.wanted = Some(setup::offered(first_time, now));
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// "Continue" and "Try again" on the "Defaults" step.
+    fn set_defaults(&mut self, again: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(wanted) = self.defaults.wanted else { return };
+        if self.defaults.busy() {
+            return;
+        }
+        let todo = setup::changes(wanted, self.defaults.now);
+        if again {
+            for d in self.defaults.doing.iter_mut().filter(|d| d.2 != Fate::Done) {
+                d.2 = Fate::Waiting;
+            }
+        } else {
+            self.defaults.doing = todo.iter().map(|(p, on)| (*p, *on, Fate::Waiting)).collect();
+        }
+        self.scroll.set_offset(point(px(0.), px(0.)));
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor()
+                .spawn(async {
+                    if let Some(f) = defaults_file() {
+                        if let Err(e) = std::fs::write(&f, "") {
+                            log::warn!("setup: could not remember the choice of defaults: {e}");
+                        }
+                    }
+                })
+                .await;
+            if let Some((_, on)) = todo.iter().copied().find(|(p, _)| *p == Part::Files) {
+                let is = cx.background_executor().spawn(async move { crate::suggest::set_file_manager(on) }).await;
+                let _ = this.update(cx, |v: &mut SetupView, cx| {
+                    if is == on {
+                        settings::update(cx, |s| s.catch_explorer_windows = on);
+                    }
+                    v.settle(Part::Files, is, Fate::Failed);
+                    cx.notify();
+                });
+            }
+            let words = setup::arguments(&todo);
+            if !words.is_empty() {
+                let answer = cx.background_executor().spawn(async move { crate::qamra_tasks::set_up(&words) }).await;
+                let _ = this.update(cx, |v, cx| {
+                    for (part, _) in todo.iter().filter(|(p, _)| *p != Part::Files) {
+                        let was = v.defaults.now[*part as usize];
+                        let (is, not) = match answer {
+                            // (starting with Windows asks for nothing: a no was not about it)
+                            Some((on, declined)) => (on[*part as usize], if declined && *part != Part::Autostart { Fate::Declined } else { Fate::Failed }),
+                            None => (was, Fate::Failed),
+                        };
+                        v.settle(*part, is, not);
+                    }
+                    cx.notify();
+                });
+            }
+            let _ = this.update_in(cx, |v, window, cx| {
+                if v.flow.now() == Step::Defaults && v.defaults.doing.iter().all(|d| d.2 == Fate::Done) {
+                    v.next(window, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// `is`: whether the part is on now. `not`: what to say when that is not what was asked for.
+    fn settle(&mut self, part: Part, is: bool, not: Fate) {
+        self.defaults.now[part as usize] = is;
+        if let Some(d) = self.defaults.doing.iter_mut().find(|d| d.0 == part) {
+            d.2 = if d.1 == is { Fate::Done } else { not };
+        }
     }
 
     fn next(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -219,7 +379,7 @@ impl SetupView {
         let asked = self.asked;
         self.looked = Looked::default();
         cx.spawn(async move |this, cx| {
-            let ((build, free), there) = cx.background_executor().spawn(async { (of_windows(), task_manager_there()) }).await;
+            let ((build, free), there) = cx.background_executor().spawn(async { (of_windows(), crate::qamra_tasks::program().is_some()) }).await;
             let go_on = this.update(cx, |v: &mut SetupView, cx| {
                 if v.asked == asked {
                     v.looked.windows = setup::windows(build);
@@ -294,7 +454,7 @@ impl SetupView {
             let name = step_name(s);
             let label = if mark == Mark::Skipped { format!("{name}: {}", tr("اتخطى", "skipped")) } else { name.to_string() };
             if i > 0 {
-                row = row.child(div().w(px(32.)).h(px(2.)).flex_shrink_0().bg(if s <= self.flow.now() { p.accent } else { p.border }));
+                row = row.child(div().w(px(24.)).h(px(2.)).flex_shrink_0().bg(if s <= self.flow.now() { p.accent } else { p.border }));
             }
             row = row.child(
                 h_flex().gap_2().items_center().child(dot).child(
@@ -624,6 +784,82 @@ impl SetupView {
             )
     }
 
+    fn defaults_step(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
+        let d = &self.defaults;
+        let row = || h_flex().w_full().min_h(px(70.)).gap_4().px_4().py_3().items_center().rounded(px(8.)).bg(p.card_bg).border_1().border_color(p.border);
+        if !d.doing.is_empty() {
+            let mut rows = v_flex().w_full().gap_3();
+            for (part, on, fate) in d.doing.iter().copied() {
+                let (icon, ink, state) = match fate {
+                    Fate::Waiting if part == Part::Autostart => (L::LoaderCircle, p.text_secondary, tr("شغالين", "Working")),
+                    Fate::Waiting => (L::LoaderCircle, p.text_secondary, tr("مستنيك", "Waiting")),
+                    Fate::Done => (L::CircleCheck, p.accent, tr("تمام", "Good")),
+                    Fate::Declined | Fate::Failed => (L::TriangleAlert, p.danger, tr("ما اتعملش", "Not done")),
+                };
+                let not = matches!(fate, Fate::Declined | Fate::Failed);
+                rows = rows.child(
+                    row()
+                        .child(Icon::new(icon).size(px(20.)).text_color(ink))
+                        .child(words(part_name(part), part_fate(part, on, fate), p))
+                        .child(badge(state, not, p))
+                        .when(not, |r| {
+                            r.child(
+                                button(("su-retry", part as usize), tr("جرّب تاني", "Try again"), Look::Plain, !d.busy(), p)
+                                    .on_click(cx.listener(|v, _, w, cx| v.set_defaults(true, w, cx))),
+                            )
+                        }),
+                );
+            }
+            let (a, b) = if d.busy() {
+                (tr("بنجهّز اختياراتك", "Setting up your choices"), tr("وافق في نافذة Windows لما تظهر.", "Approve in the Windows prompt when it appears."))
+            } else {
+                (
+                    tr("تقدر تكمّل من غيرها", "You can go on without it"),
+                    tr("اللي ما اتعملش فضل زي ما كان، وتلاقيه بعدين في الإعدادات.", "What was not done stays as it was. You can find it later in Settings."),
+                )
+            };
+            return v_flex().gap(px(28.)).child(Self::heading(a, b, p)).child(rows);
+        }
+        let group = |name: &'static str| v_flex().w_full().gap_2().child(div().text_sm().font_weight(FontWeight::MEDIUM).text_color(p.text).child(para(name)));
+        let mut files = group(tr("مدير الملفات", "File manager"));
+        let mut tasks = group(tr("مدير المهام", "Task manager"));
+        let on = d.wanted.unwrap_or_default();
+        let known = d.wanted.is_some();
+        for (part, id, switch_id) in [
+            (Part::Files, "su-d-files", "su-ds-files"),
+            (Part::Tasks, "su-d-tasks", "su-ds-tasks"),
+            (Part::Sensors, "su-d-sensors", "su-ds-sensors"),
+            (Part::Admin, "su-d-admin", "su-ds-admin"),
+            (Part::Autostart, "su-d-auto", "su-ds-auto"),
+        ] {
+            let flip = move |v: &mut SetupView, cx: &mut Context<Self>| {
+                if let Some(w) = &mut v.defaults.wanted {
+                    w[part as usize] = !w[part as usize];
+                    cx.notify();
+                }
+            };
+            let one = row()
+                .id(id)
+                .when(known, |r| r.cursor_pointer().on_click(cx.listener(move |v, _, _, cx| flip(v, cx))))
+                .child(words(part_name(part), part_about(part), p))
+                .child(super::editor::switch(switch_id, on[part as usize], p).when(!known, |s| s.opacity(0.45)).on_click(cx.listener(move |v, _, _, cx| {
+                    // (the row would turn it back)
+                    cx.stop_propagation();
+                    flip(v, cx);
+                })));
+            if part == Part::Files { files = files.child(one) } else { tasks = tasks.child(one) }
+        }
+        v_flex()
+            .gap_6()
+            .child(Self::heading(
+                tr("خلّي قمرة هي الأساسية على جهازك", "Make Qomra the default on your PC"),
+                tr("مفيش حاجة بتتغير قبل ما تدوس كمّل، وWindows هيطلب موافقتك.", "Nothing changes until you press Continue. Windows will ask for your approval."),
+                p,
+            ))
+            .child(files)
+            .child(tasks)
+    }
+
     fn ready(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
         let linked = self.linked(cx).is_some();
         let mut cards = h_flex().w_full().flex_wrap().items_stretch().gap_4();
@@ -695,8 +931,26 @@ impl SetupView {
                 skip = false;
                 row = row.child(big("su-without", tr("كمّل من غير مساعد", "Continue without the assistant"), Look::Plain, true).on_click(cx.listener(|v, _, w, cx| {
                     v.wanted = None;
-                    v.leave_to(Some(Step::Ready), w, cx);
+                    v.leave_to(Some(Step::Defaults), w, cx);
                 })));
+            }
+            Step::Defaults if self.defaults.doing.is_empty() => {
+                let on = self.defaults.wanted.is_some();
+                row = row.child(big("su-next", carry_on, Look::Primary, on).when(on, |d| {
+                    d.on_click(cx.listener(|v, _, w, cx| {
+                        let nothing = v.defaults.wanted.is_some_and(|w| setup::changes(w, v.defaults.now).is_empty());
+                        if nothing { v.next(w, cx) } else { v.set_defaults(false, w, cx) }
+                    }))
+                }));
+            }
+            Step::Defaults => {
+                skip = false;
+                back = false;
+                let on = !self.defaults.busy();
+                row = row
+                    .child(big("su-next", carry_on, Look::Primary, on).when(on, |d| d.on_click(cx.listener(|v, _, w, cx| v.next(w, cx)))))
+                    // (back to the choices)
+                    .child(big("su-back", tr("رجوع", "Back"), Look::Plain, on).when(on, |d| d.on_click(cx.listener(|v, _, w, cx| v.arrive(w, cx)))));
             }
             Step::Ready => {
                 skip = false;
@@ -731,6 +985,7 @@ impl Render for SetupView {
             Step::Check => self.check_step(&p, cx),
             Step::Assistant => self.assistant_step(&p, cx),
             Step::Connect => self.connect_step(&p, cx),
+            Step::Defaults => self.defaults_step(&p, cx),
             Step::Ready => self.ready(&p, cx),
         };
         let column = || div().w_full().max_w(px(1008.)).mx_auto().px_6();

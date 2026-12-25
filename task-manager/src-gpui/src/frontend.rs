@@ -929,6 +929,11 @@ impl Desktop {
         this
     }
 }
+/// The version of the welcome a person has seen once Qomra's setup has asked its questions.
+pub fn onboarding_version() -> u32 {
+    welcome::configuration()["onboardingVersion"].as_u64().unwrap_or(0) as u32
+}
+
 pub fn run(host: Host, options: Options) -> anyhow::Result<()> {
     let open_error: Arc<std::sync::Mutex<Option<anyhow::Error>>> =
         Arc::new(std::sync::Mutex::new(None));

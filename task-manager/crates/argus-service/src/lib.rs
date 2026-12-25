@@ -34,6 +34,24 @@ pub mod user_pipe;
 mod util;
 mod verified;
 
+/// Runs this program again with an administrator's rights, and waits: its exit code, or Windows' error (1223: the user said no).
+pub fn run_self_elevated(parameters: &str) -> std::result::Result<u32, u32> {
+    let exe = std::env::current_exe().map_err(|e| e.raw_os_error().map_or(87, |code| code as u32))?;
+    uac::run(&uac::Request {
+        exe: &exe,
+        parameters,
+        directory: None,
+        timeout_ms: windows::Win32::System::Threading::INFINITE,
+        shell_stage: "setup ShellExecuteExW (UAC)",
+        exit_stage: None,
+        collect_label: None,
+    })
+    .map_err(|error| match error {
+        uac::Error::Shell(code) | uac::Error::ExitCode(code) => code,
+        uac::Error::NoProcessHandle | uac::Error::Timeout => 6,
+    })
+}
+
 pub use admin::AdminError;
 pub use background::{NetworkClient, RuleRunner};
 pub use diagnostics::ServiceDiagnostics;

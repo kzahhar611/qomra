@@ -20,7 +20,7 @@ jobs:
           REF: ${{ github.ref_name }}
           TAG: ${{ github.ref_type == 'tag' }}
         run: |
-          v=1.0.0-beta.1; if [ "$TAG" = true ]; then v="${REF#v}"; fi
+          v=1.0.0-beta.2; if [ "$TAG" = true ]; then v="${REF#v}"; fi
           [[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[a-z0-9.]+)?$ ]] || { echo "not a version: $v"; exit 1; }
           echo "version=$v" >> "$GITHUB_OUTPUT"
   build:

@@ -277,6 +277,7 @@ pub fn update(cx: &mut App, f: impl FnOnce(&mut Settings)) {
     let directlook_reload = s.windows_file_explorer_theme != explorer_theme_before
         // (an open preview kept the old light or dark look until the program was started again)
         || s.theme != old.theme
+        || s.language != old.language
         || s.run_in_background != old.run_in_background
         || s.hide_tray_icon != old.hide_tray_icon;
     // the dialog DLL reads its per-app list from a file of its own (issue 371)

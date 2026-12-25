@@ -14,11 +14,31 @@ pub fn label() -> &'static str {
     }
 }
 
-/// Starts the program named in the environment, or Windows' Task Manager when there is none or it does not start.
-pub fn open() {
+/// The task manager's program: the one named in the environment, or the one beside this program. The setup's check of the PC asks here
+/// too: it looked at the environment alone once, and told everyone with an installed copy that the task manager was missing.
+pub fn program() -> Option<PathBuf> {
     let named = std::env::var_os("QAMRA_TASK_MANAGER").filter(|v| !v.is_empty()).map(PathBuf::from);
-    let program = named.or_else(|| Some(std::env::current_exe().ok()?.with_file_name("argus.exe")).filter(|p| p.is_file()));
-    let Some(program) = program else {
+    find(named, std::env::current_exe().ok())
+}
+
+fn find(named: Option<PathBuf>, this_program: Option<PathBuf>) -> Option<PathBuf> {
+    named.or_else(|| Some(this_program?.with_file_name("argus.exe"))).filter(|p| p.is_file())
+}
+
+/// Runs its `--qomra-setup` with these words and waits for it, also while Windows asks for an approval: not for the interface thread.
+/// With no words it changes nothing and says what is on.
+pub fn set_up(words: &[String]) -> Option<(rf_core::qamra::setup::Parts, bool)> {
+    let code = std::process::Command::new(program()?).arg("--qomra-setup").args(words).status().map_err(|e| log::warn!("qamra: the task manager's setup did not start: {e}")).ok()?.code()?;
+    let answer = rf_core::qamra::setup::answer(code);
+    if answer.is_none() {
+        log::warn!("qamra: the task manager's setup ended with {code}");
+    }
+    answer
+}
+
+/// Starts [`program`], or Windows' Task Manager when there is none or it does not start.
+pub fn open() {
+    let Some(program) = program() else {
         log::warn!("qamra: the task manager is not there, opening Windows' Task Manager");
         return crate::dock::actions::open_task_manager_using(false);
     };
@@ -32,5 +52,24 @@ pub fn open() {
     if let Err(e) = start.spawn() {
         log::warn!("qamra: cannot start {}: {e}", program.display());
         crate::dock::actions::open_task_manager_using(false);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::find;
+
+    #[test]
+    fn an_installed_copy_finds_the_task_manager_beside_it() {
+        let dir = std::env::temp_dir().join(format!("qamra-tasks-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (me, beside, named) = (dir.join("rustyfiles.exe"), dir.join("argus.exe"), dir.join("another.exe"));
+        assert_eq!(find(None, Some(me.clone())), None, "not there");
+        std::fs::write(&beside, "").unwrap();
+        assert_eq!(find(None, Some(me.clone())), Some(beside.clone()), "with nothing in the environment");
+        assert_eq!(find(Some(named.clone()), Some(me.clone())), None, "a named one that is gone is not replaced in a test");
+        std::fs::write(&named, "").unwrap();
+        assert_eq!(find(Some(named.clone()), Some(me)), Some(named));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -26,6 +26,7 @@ mod native_runtime;
 mod packaging;
 mod platform;
 mod portable_cleanup;
+mod qomra_setup;
 mod regional;
 mod restart;
 mod sampler;
@@ -201,6 +202,7 @@ pub fn run() -> anyhow::Result<()> {
         tasks::run_mode,
         portable_cleanup::run_mode,
         argus_app::reveal::run_mode,
+        qomra_setup::run_mode,
     ] {
         if let Some(code) = mode() {
             std::process::exit(code);

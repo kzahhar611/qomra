@@ -153,9 +153,12 @@ fn handle(msg: Msg, cx: &mut App) {
             // rustyfiles' settings too: language, theme, and whether it has a tray icon
             let settings = crate::settings::Settings::load();
             let had = cx.global::<crate::settings::Settings>();
-            let look_changed = had.windows_file_explorer_theme != settings.windows_file_explorer_theme || had.theme != settings.theme;
+            let look_changed = had.windows_file_explorer_theme != settings.windows_file_explorer_theme || had.theme != settings.theme || had.language != settings.language;
             cx.set_global(settings);
             if look_changed {
+                // (the toolkit's own colours too: the title bar's name and symbols are drawn in them, and kept the theme this process
+                // had started with, dark on dark)
+                crate::settings::apply_component_theme(cx);
                 cx.refresh_windows();
             }
             sync_tray(cx);

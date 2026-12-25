@@ -162,6 +162,17 @@ pub fn enable_admin(app: &crate::native_runtime::Host, path: &Path) -> Result<()
     Ok(())
 }
 
+/// Turns the entry on without the window's host: Qomra's setup.
+pub fn enable_for(id: &str, product: &str) -> Result<(), String> {
+    let Some(path) = argus_service::admin::launcher(id) else {
+        return enable_current(product);
+    };
+    let args = format!("{} {ARGS}", argus_service::admin::launcher_arguments(id));
+    write(HKEY_CURRENT_USER, RUN, product, &command(&path, args.trim())).map_err(os_text)?;
+    approve(product);
+    Ok(())
+}
+
 /// Retarget only an existing Argus entry, preserving StartupApproved state.
 pub fn follow_admin(app: &crate::native_runtime::Host, previous_source: Option<&Path>) {
     let product = &app.package_info().name;

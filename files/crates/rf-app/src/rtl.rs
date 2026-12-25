@@ -9,6 +9,68 @@ use gpui_kit::{
 use unicode_bidi::{BidiClass, BidiInfo, Level, bidi_class};
 use unicode_segmentation::UnicodeSegmentation;
 
+/// A part of a window that stays left to right while the window is laid out right to left: the files list. In an Arabic interface only
+/// the menus, the bars and the pages turn; an item keeps its icon at the left with the name after it, and the items run from the left.
+///
+/// WHY an element: the toolkit knows one direction for all windows and one for a whole window, and reads it when it places an element
+/// (its prepaint). So the direction is turned off while this part is laid out, placed and drawn, and put back after it. The part's own
+/// box is placed before that, with the window's direction. What it opens on the window's top layer (a menu) is placed after it, and
+/// follows the window.
+pub(crate) fn left_to_right(part: impl IntoElement) -> LeftToRight {
+    LeftToRight(part.into_any_element())
+}
+
+pub(crate) struct LeftToRight(AnyElement);
+
+/// Lays out left to right until it is dropped, also when a panic ends the drawing.
+struct NoMirror(bool);
+
+impl NoMirror {
+    fn new() -> Self {
+        let was = gpui_kit::layout_rtl();
+        if was {
+            gpui_kit::set_layout_rtl(false);
+        }
+        NoMirror(was)
+    }
+}
+
+impl Drop for NoMirror {
+    fn drop(&mut self) {
+        if self.0 {
+            gpui_kit::set_layout_rtl(true);
+        }
+    }
+}
+
+impl Element for LeftToRight {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(&mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>, window: &mut Window, cx: &mut App) -> (LayoutId, ()) {
+        let _off = NoMirror::new();
+        (self.0.request_layout(window, cx), ())
+    }
+
+    fn prepaint(&mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>, _: Bounds<Pixels>, _: &mut (), window: &mut Window, cx: &mut App) {
+        let _off = NoMirror::new();
+        self.0.prepaint(window, cx);
+    }
+
+    fn paint(&mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>, _: Bounds<Pixels>, _: &mut (), _: &mut (), window: &mut Window, cx: &mut App) {
+        let _off = NoMirror::new();
+        self.0.paint(window, cx);
+    }
+}
+
 pub fn display_text(text: &str) -> String {
     // DirectWrite does not honour the isolate marks: it took the line as left to right and put a Latin extension on the wrong side of
     // an Arabic name. Without them the line's own first letter sets its direction (gpui_platform_windows, `direct_write.rs`).

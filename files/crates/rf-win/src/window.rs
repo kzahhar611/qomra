@@ -681,6 +681,31 @@ pub fn answer_no_activate(hwnd: isize) {
     NOACTIVATE_PREVIOUS.lock().unwrap_or_else(|p| p.into_inner()).push((hwnd, old));
 }
 
+/// Gives the keyboard from the popup `from` back to `to`, leaving `to` under the windows it was already under. Nothing happens when
+/// `from` does not have the keyboard (another program was clicked) or nothing lies over `to`: Windows does the rest as the popup goes.
+pub fn hand_keyboard_back(from: isize, to: isize) {
+    use windows::Win32::UI::WindowsAndMessaging::{GW_HWNDPREV, GetWindow, IsIconic, IsWindowVisible, SetForegroundWindow};
+    if from == 0 || to == 0 || !is_foreground(from) {
+        return;
+    }
+    let over = |w: HWND| unsafe { GetWindow(w, GW_HWNDPREV) }.ok();
+    let mut above = over(HWND(to as *mut _));
+    while let Some(w) = above {
+        let id = w.0 as isize;
+        // (the topmost band starts here: nothing ordinary lies over the window)
+        if is_topmost(id) {
+            return;
+        }
+        if id != from && unsafe { IsWindowVisible(w).as_bool() && !IsIconic(w).as_bool() } {
+            if unsafe { SetForegroundWindow(HWND(to as *mut _)) }.as_bool() {
+                place_behind(to, id);
+            }
+            return;
+        }
+        above = over(w);
+    }
+}
+
 /// Raises `hwnd` to the top of the Z-order without activating it or stealing keyboard/mouse capture.
 pub fn raise_no_activate(hwnd: isize) {
     use windows::Win32::UI::WindowsAndMessaging::{HWND_TOP, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos};

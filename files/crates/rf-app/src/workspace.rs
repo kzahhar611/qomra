@@ -3381,7 +3381,8 @@ impl Workspace {
                 self.focus_active(window, cx);
                 cx.notify();
             }
-            _ => match tabbar_step(self.tabbar_cursor, self.tabs.len(), key).filter(|_| !m.shift) {
+            // (right to left the first tab is at the right: the two side arrows change places)
+            _ => match tabbar_step(self.tabbar_cursor, self.tabs.len(), crate::liquid::slider_arrow(key)).filter(|_| !m.shift) {
                 Some(to) => {
                     self.tabbar_cursor = to;
                     cx.notify();

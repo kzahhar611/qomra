@@ -37,7 +37,7 @@ fn divider(p: &Palette) -> Div {
     div().mt_2().h(px(1.)).w_full().bg(p.divider)
 }
 
-fn render(v: &Entity<FolderView>, owner: AnyWindowHandle, dual: Rc<Cell<bool>>, shelf: Rc<Cell<bool>>, p: &Palette, _window: &mut Window, cx: &mut App) -> AnyElement {
+fn render(v: &Entity<FolderView>, owner: AnyWindowHandle, dual: Rc<Cell<bool>>, shelf: Rc<Cell<bool>>, p: &Palette, window: &mut Window, cx: &mut App) -> AnyElement {
     let (mode, style, size, hidden, compared, subfolders) = {
         let r = v.read(cx);
         (r.view_mode, r.grid_style, r.layout_size(), r.filter.show_hidden, r.is_compared(), r.compare_subfolders())
@@ -104,6 +104,7 @@ fn render(v: &Entity<FolderView>, owner: AnyWindowHandle, dual: Rc<Cell<bool>>, 
     // (the slider has the keyboard after a click on it, as the ones in Settings: the arrows, Home, End and Page Up / Down)
     let focus = crate::settings_view::hg_focus(cx, SIZE_SLIDER_ID);
     let (f_down, w_key) = (focus.clone(), weak.clone());
+    let focused = enabled && focus.is_focused(window);
     let slider = div()
         .id("lt-size")
         .key_context(crate::actions::SLIDER_CTX)
@@ -113,7 +114,6 @@ fn render(v: &Entity<FolderView>, owner: AnyWindowHandle, dual: Rc<Cell<bool>>, 
         .rounded(px(12.))
         .when(enabled, |d| {
             d.track_focus(&focus)
-                .focus(|s| s.shadow(vec![BoxShadow { color: p.accent, offset: point(px(0.), px(0.)), blur_radius: px(0.), spread_radius: px(1.), inset: false }]))
                 .on_mouse_down(MouseButton::Left, move |_, window, cx| window.focus(&f_down, cx))
                 .capture_key_down(move |ev: &KeyDownEvent, window, cx| {
                     let k = &ev.keystroke;
@@ -148,6 +148,8 @@ fn render(v: &Entity<FolderView>, owner: AnyWindowHandle, dual: Rc<Cell<bool>>, 
                 .border_color(p.border)
                 .child(div().m(px(4.)).size(px(8.)).rounded_full().bg(track_color)),
         )
+        // (a ring around it, laid over so that nothing moves)
+        .when(focused, |d| d.child(div().absolute().top(px(-1.)).bottom(px(-1.)).left(px(-1.)).right(px(-1.)).rounded(px(13.)).border_1().border_color(p.accent)))
         .child(stop_row);
     let size_icons = div()
         .relative()

@@ -1447,7 +1447,8 @@ impl Render for RecycleView {
                 // that scrolls only sideways)
                 let width = self.name_width.unwrap_or(MIN_NAME_WIDTH) + self.location_width + self.deleted_width + self.size_width;
                 let padding = 2. * (6. + 12.) + 4. * 8. + ROW_PICTURE + if checkboxes { 16. + 8. } else { 0. };
-                div()
+                // (left to right in every language, as the files list)
+                crate::rtl::left_to_right(div()
                     .relative()
                     .flex_1()
                     .min_h_0()
@@ -1462,7 +1463,7 @@ impl Render for RecycleView {
                     .when(cx.global::<crate::settings::Settings>().show_scrollbar, |d| {
                         let rows = VisibleRows { rows: self.scroll.clone(), visible: self.column_scroll.clone() };
                         d.child(Scrollbar::vertical(&rows).id("recycle-scrollbar").mode(crate::folder_view::scrollbar_mode()))
-                    })
+                    }))
                     .into_any_element()
             })
             .children(self.settings.clone())

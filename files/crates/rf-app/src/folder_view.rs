@@ -3024,7 +3024,7 @@ impl FolderView {
                     ), self.part_frac(ei))).when_some(self.path_of(ei).and_then(|p| crate::tags::first_color(&p, cx)), |d, c| d.child(crate::tags::corner_dot(c, p.card_bg))))
                     .child(name_el)
                     .children(compare_marks.as_ref().and_then(|m| self.compare_mark_of(m, ei)).map(|m| compare::badge(m, vi)))
-                    .when(is_dir, |d| d.child(Icon::new(crate::qamra::onward_chevron()).size(px(12.)).text_color(p.text_tertiary)))
+                    .when(is_dir, |d| d.child(Icon::new(L::ChevronRight).size(px(12.)).text_color(p.text_tertiary)))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, ev: &MouseDownEvent, window, cx| this.on_row_mouse_down(vi, ev, window, cx)),
@@ -5027,7 +5027,7 @@ impl FolderView {
                 cx.stop_propagation();
                 this.toggle_group(key.as_ref(), cx);
             }))
-            .child(Icon::new(if folded { crate::qamra::onward_chevron() } else { L::ChevronDown }).size(px(12.)))
+            .child(Icon::new(if folded { L::ChevronRight } else { L::ChevronDown }).size(px(12.)))
     }
 
     /// Only the arrow folds the group (issue 2353).
@@ -6145,12 +6145,6 @@ impl FolderView {
     /// A step sideways: an item in the grid, a column of the List filled column by column.
     fn side_step(&self) -> isize {
         if self.list_rows > 0 { self.list_rows as isize } else { 1 }
-    }
-
-    /// The step of the Right arrow in the grid (Left is the other way): right to left the next item stands to the left. The List
-    /// filled column by column places its columns from the left in either direction, so it keeps the arrows as they are.
-    fn right_step(&self) -> isize {
-        step_to_the_right(self.side_step(), self.list_rows > 0, gpui_kit::layout_rtl())
     }
 
     /// Whether the folder shows the List layout filled column by column (Settings: `list_columns_first`; issue 170: "an optional
@@ -12449,26 +12443,6 @@ enum HomeMove {
     PageDown,
 }
 
-/// How far the Right arrow goes in the grid: `side` items on, or back when the tiles run right to left. `by_column`: the List filled
-/// column by column, whose columns always start at the left.
-fn step_to_the_right(side: isize, by_column: bool, rtl: bool) -> isize {
-    if rtl && !by_column { -side } else { side }
-}
-
-#[cfg(test)]
-mod right_arrow_tests {
-    use core::prelude::v1::test;
-
-    #[test]
-    fn the_right_arrow_goes_to_the_item_on_the_right() {
-        assert_eq!(super::step_to_the_right(1, false, false), 1);
-        assert_eq!(super::step_to_the_right(1, false, true), -1);
-        // (a column of 12 rows)
-        assert_eq!(super::step_to_the_right(12, true, false), 12);
-        assert_eq!(super::step_to_the_right(12, true, true), 12);
-    }
-}
-
 /// Where Home, End, Page Up and Page Down go on Home, and the arrows (`home_step`): the first tile; the last; a page of `rows` rows up
 /// or down, by the same rule as the arrow key (the column kept where the row has it), stopping on the last or first row.
 fn home_jump(groups: &[(usize, usize)], at: Option<(usize, usize)>, step: HomeMove, rows: usize) -> Option<(usize, usize)> {
@@ -13329,7 +13303,7 @@ fn static_column(
                                 None => crate::settings::loading_icon(icons::icon_for(cat), px(16.), theme::kind_color(cat, pal.dark), is_dir),
                             })
                             .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().child(crate::rtl::display_text(&shown_name(e, ext))))
-                            .when(is_dir, |d| d.child(Icon::new(crate::qamra::onward_chevron()).size(px(12.)).text_color(pal.text_tertiary)))
+                            .when(is_dir, |d| d.child(Icon::new(L::ChevronRight).size(px(12.)).text_color(pal.text_tertiary)))
                             // the press is the row's: the list's background under the columns took it as a click on nothing and
                             // cleared the selection, which took this column away before the button came up, and the click was lost
                             // (issue 57: "If I click on one of the folders in the second column, it disappears")
@@ -13729,7 +13703,7 @@ impl Render for FolderView {
         let content = match self.location() {
             Location::Home => {
                 let page = self.render_home(&p, window, cx);
-                self.wrap_nav_anim(page, true)
+                crate::rtl::left_to_right(self.wrap_nav_anim(page, true)).into_any_element()
             }
             Location::Settings => {
                 let page = crate::settings_view::render(&p, window, cx, self.lens_owner, &self.settings_scroll);
@@ -13797,7 +13771,8 @@ impl Render for FolderView {
                 let rv = self.bin_view(cx);
                 self.wrap_nav_anim(div().size_full().child(rv).into_any_element(), true)
             }
-            _ => self.render_details(&p, window, cx),
+            // (the files and Home's tiles stay left to right in every language: `rtl::left_to_right`)
+            _ => crate::rtl::left_to_right(self.render_details(&p, window, cx)).into_any_element(),
         };
         div()
             .id("folder-view")
@@ -13848,9 +13823,9 @@ impl Render for FolderView {
                 match this.view_mode {
                 _ if this.renaming.is_some() => {}
                 _ if matches!(this.location(), Location::Home) => {
-                    this.home_arrow(if gpui_kit::layout_rtl() { HomeMove::Right } else { HomeMove::Left }, cx);
+                    this.home_arrow(HomeMove::Left, cx);
                 }
-                ViewMode::Grid => this.key_move(-this.right_step(), cx),
+                ViewMode::Grid => this.key_move(-this.side_step(), cx),
                 ViewMode::Columns => this.up(cx),
                 ViewMode::Details => {}
             }
@@ -13863,9 +13838,9 @@ impl Render for FolderView {
                 match this.view_mode {
                 _ if this.renaming.is_some() => {}
                 _ if matches!(this.location(), Location::Home) => {
-                    this.home_arrow(if gpui_kit::layout_rtl() { HomeMove::Left } else { HomeMove::Right }, cx);
+                    this.home_arrow(HomeMove::Right, cx);
                 }
-                ViewMode::Grid => this.key_move(this.right_step(), cx),
+                ViewMode::Grid => this.key_move(this.side_step(), cx),
                 ViewMode::Columns => {
                     if let Some(ei) = this.cursor_entry().filter(|&ei| this.entries[ei as usize].is_dir()) {
                         this.open_entry(ei, cx);
@@ -13877,13 +13852,13 @@ impl Render for FolderView {
             .on_action(cx.listener(|this, _: &ExtendLeft, _, cx| {
                 if this.bin_key_move(-1, true, cx) {
                 } else if this.renaming.is_none() && this.view_mode == ViewMode::Grid {
-                    this.move_cursor(-this.right_step(), true, cx);
+                    this.move_cursor(-this.side_step(), true, cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &ExtendRight, _, cx| {
                 if this.bin_key_move(1, true, cx) {
                 } else if this.renaming.is_none() && this.view_mode == ViewMode::Grid {
-                    this.move_cursor(this.right_step(), true, cx);
+                    this.move_cursor(this.side_step(), true, cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &PageDown, _, cx| {

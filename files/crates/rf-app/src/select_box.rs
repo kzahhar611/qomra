@@ -337,7 +337,13 @@ fn close_open(cx: &mut App) {
     let w = p.window;
     gpui_platform_windows::KEEP_ACTIVE_LOOK.store(false, std::sync::atomic::Ordering::Relaxed);
     cx.defer(move |cx| {
-        let _ = w.update(cx, |_, window, _| window.remove_window());
+        // A preview shown over the window without taking the keyboard went behind it as the list closed: Windows brings the window that
+        // gets the keyboard back to the top. Given back by us first, it stays where it was.
+        let owner = p.owner.update(cx, |_, window, _| crate::look::window::hwnd_of(window)).unwrap_or(0);
+        let _ = w.update(cx, |_, window, _| {
+            rf_win::window::hand_keyboard_back(crate::look::window::hwnd_of(window), owner);
+            window.remove_window();
+        });
     });
 }
 
@@ -468,7 +474,10 @@ impl SelectView {
         self.dismiss(cx);
         cx.defer(move |cx| {
             let _ = main.update(cx, |_, window, cx| {
-                window.activate_window();
+                // (already given the keyboard as the list closed, without coming over a preview: see `close_open`)
+                if !rf_win::window::is_foreground(crate::look::window::hwnd_of(window)) {
+                    window.activate_window();
+                }
                 run(window, cx);
                 window.refresh();
             });

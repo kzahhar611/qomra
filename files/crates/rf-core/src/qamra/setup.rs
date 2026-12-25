@@ -1,4 +1,4 @@
-//! The welcome and setup (SC-01 to SC-07): which step comes when, when it opens by itself, and what the look at the PC says. The
+//! The welcome and setup (SC-01 to SC-08): which step comes when, when it opens by itself, and what the look at the PC says. The
 //! window that shows it is `rf-app`'s `qamra/setup.rs`.
 
 /// The steps in their order, as the line on top of the window shows them.
@@ -9,11 +9,12 @@ pub enum Step {
     Check,
     Assistant,
     Connect,
+    Defaults,
     Ready,
 }
 
 impl Step {
-    pub const ALL: [Step; 6] = [Step::Language, Step::Look, Step::Check, Step::Assistant, Step::Connect, Step::Ready];
+    pub const ALL: [Step; 7] = [Step::Language, Step::Look, Step::Check, Step::Assistant, Step::Connect, Step::Defaults, Step::Ready];
 }
 
 /// How a step is drawn on the line.
@@ -57,7 +58,8 @@ impl Flow {
             Step::Look => Step::Check,
             Step::Check => Step::Assistant,
             Step::Assistant if assistant => Step::Connect,
-            Step::Assistant | Step::Connect | Step::Ready => Step::Ready,
+            Step::Assistant | Step::Connect => Step::Defaults,
+            Step::Defaults | Step::Ready => Step::Ready,
         };
         self.go(to);
     }
@@ -183,6 +185,71 @@ impl Looked {
     }
 }
 
+/// What the "Defaults" step (SC-08) turns on and off.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Part {
+    /// Folders open in Qomra.
+    Files,
+    /// Qomra's task manager opens in place of Windows'.
+    Tasks,
+    Sensors,
+    Admin,
+    Autostart,
+}
+
+impl Part {
+    pub const ALL: [Part; 5] = [Part::Files, Part::Tasks, Part::Sensors, Part::Admin, Part::Autostart];
+
+    /// The name the task manager's `--qomra-setup` knows it by, and its bit in the answer. Folders are this program's own.
+    fn told(self) -> Option<(&'static str, i32)> {
+        match self {
+            Part::Files => None,
+            Part::Tasks => Some(("taskmgr", 1)),
+            Part::Sensors => Some(("sensors", 2)),
+            Part::Admin => Some(("admin", 4)),
+            Part::Autostart => Some(("autostart", 8)),
+        }
+    }
+}
+
+/// One for each of [`Part::ALL`].
+pub type Parts = [bool; 5];
+
+/// What the switches stand at before anyone touched them. The first time the two that make Qomra the default are offered on, beside
+/// what is on already; later the step shows what is.
+pub fn offered(first_time: bool, now: Parts) -> Parts {
+    let mut p = now;
+    if first_time {
+        p[Part::Files as usize] = true;
+        p[Part::Tasks as usize] = true;
+    }
+    p
+}
+
+/// What "Continue" has to do: only what is not so already.
+pub fn changes(wanted: Parts, now: Parts) -> Vec<(Part, bool)> {
+    Part::ALL.into_iter().filter(|p| wanted[*p as usize] != now[*p as usize]).map(|p| (p, wanted[p as usize])).collect()
+}
+
+/// The task manager's part of the changes, as its `--qomra-setup` takes them.
+pub fn arguments(changes: &[(Part, bool)]) -> Vec<String> {
+    changes.iter().filter_map(|(p, on)| p.told().map(|(name, _)| format!("{}{name}", if *on { '+' } else { '-' }))).collect()
+}
+
+/// The exit code of `--qomra-setup`: what is on now, and whether Windows' question was answered with no. `None` when it is no answer
+/// (an older task manager, or one that stopped).
+pub fn answer(code: i32) -> Option<(Parts, bool)> {
+    // (above Windows' own small error codes, which the same program ends with when it refuses: 50, 87)
+    if !(256..288).contains(&code) {
+        return None;
+    }
+    let mut on = Parts::default();
+    for p in Part::ALL {
+        on[p as usize] = p.told().is_some_and(|(_, bit)| code & bit != 0);
+    }
+    Some((on, code & 16 != 0))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -199,14 +266,16 @@ mod tests {
         for _ in 0..4 {
             f.next(false);
         }
-        assert_eq!(f.now(), Step::Ready);
-        assert_eq!(marks(&f, false), [Done, Done, Done, Done, Skipped, Now]);
+        assert_eq!(f.now(), Step::Defaults);
+        assert_eq!(marks(&f, false), [Done, Done, Done, Done, Skipped, Now, Ahead]);
         f.back();
         assert_eq!(f.now(), Step::Assistant);
         f.next(true);
         assert_eq!(f.now(), Step::Connect);
         f.next(true);
-        assert_eq!(marks(&f, true), [Done, Done, Done, Done, Done, Now]);
+        assert_eq!(marks(&f, true), [Done, Done, Done, Done, Done, Now, Ahead]);
+        f.next(true);
+        assert_eq!(marks(&f, true), [Done, Done, Done, Done, Done, Done, Now]);
         // (went on without finishing the sign-in)
         assert_eq!(f.mark(Step::Connect, false), Skipped);
     }
@@ -217,14 +286,36 @@ mod tests {
         let mut f = Flow::default();
         f.next(false);
         f.skip();
-        assert_eq!(marks(&f, false), [Done, Done, Skipped, Skipped, Skipped, Now]);
+        assert_eq!(marks(&f, false), [Done, Done, Skipped, Skipped, Skipped, Skipped, Now]);
         f.skip();
         f.back();
         assert_eq!(f.now(), Step::Look);
-        assert_eq!(marks(&f, false), [Done, Now, Ahead, Ahead, Ahead, Ahead]);
+        assert_eq!(marks(&f, false), [Done, Now, Ahead, Ahead, Ahead, Ahead, Ahead]);
         f.back();
         f.back();
         assert_eq!(f, Flow::default());
+    }
+
+    #[test]
+    fn continue_changes_only_what_is_not_so_already() {
+        let first = offered(true, Parts::default());
+        assert_eq!(first, [true, true, false, false, false]);
+        assert_eq!(changes(first, Parts::default()), [(Part::Files, true), (Part::Tasks, true)]);
+        assert_eq!(changes(first, first), []);
+        assert_eq!(offered(false, Parts::default()), Parts::default(), "someone who turned them off is not asked again");
+        let c = changes([true, false, true, false, true], [false, true, false, false, false]);
+        assert_eq!(arguments(&c), ["-taskmgr", "+sensors", "+autostart"]);
+        assert!(arguments(&[(Part::Files, true)]).is_empty());
+    }
+
+    #[test]
+    fn the_task_managers_answer_is_read() {
+        assert_eq!(answer(256), Some((Parts::default(), false)));
+        assert_eq!(answer(256 + 1 + 8), Some(([false, true, false, false, true], false)));
+        assert_eq!(answer(256 + 2 + 16), Some(([false, false, true, false, false], true)));
+        for not in [0, 1, 50, 87, 255, 288, -1073741819] {
+            assert_eq!(answer(not), None);
+        }
     }
 
     #[test]

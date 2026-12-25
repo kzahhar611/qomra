@@ -364,16 +364,23 @@ fn open_default_apps() {
     }
 }
 
+/// Folders open in this program, or in Explorer again: whether they open here now. Writes to the registry, not for the interface thread.
+pub(crate) fn set_file_manager(on: bool) -> bool {
+    let classes = rf_win::default_fm::CLASSES;
+    let exe = std::env::current_exe().map(|e| rf_win::package::launch_path(&e).display().to_string()).unwrap_or_default();
+    let r = if on { rf_win::default_fm::enable(&exe, classes) } else { rf_win::default_fm::disable(classes) };
+    if let Err(e) = r {
+        log::warn!("default file manager: {e:#}");
+    }
+    let now = rf_win::default_fm::is_enabled(classes);
+    crate::DEFAULT_FM.store(now, Relaxed);
+    now
+}
+
 fn turn(item: Item, on: bool, cx: &mut App) {
     match item {
         Item::FileManager => in_background(cx, move || {
-            let classes = rf_win::default_fm::CLASSES;
-            let exe = std::env::current_exe().map(|e| rf_win::package::launch_path(&e).display().to_string()).unwrap_or_default();
-            let r = if on { rf_win::default_fm::enable(&exe, classes) } else { rf_win::default_fm::disable(classes) };
-            if let Err(e) = r {
-                log::warn!("default file manager: {e:#}");
-            }
-            crate::DEFAULT_FM.store(rf_win::default_fm::is_enabled(classes), Relaxed);
+            set_file_manager(on);
         }),
         Item::CatchExplorer => settings::update(cx, |s| s.catch_explorer_windows = on),
         Item::Dock => settings::update(cx, |s| s.dock_enabled = on),
