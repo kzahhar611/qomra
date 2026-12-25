@@ -276,6 +276,12 @@ FunctionEnd
   DeleteRegValue HKCU "Software\Classes\${EXT}\OpenWithProgids" "Qomra.Archive"
 !macroend
 
+; The name Windows itself keeps for a program that was opened
+!macro FORGET_NAME EXE
+  DeleteRegValue HKCU "Software\Classes\Local Settings\Software\Microsoft\Windows\Shell\MuiCache" "$INSTDIR\${EXE}.FriendlyAppName"
+  DeleteRegValue HKCU "Software\Classes\Local Settings\Software\Microsoft\Windows\Shell\MuiCache" "$INSTDIR\${EXE}.ApplicationCompany"
+!macroend
+
 ; What rf_win::default_fm_undo::clean_up does, for when rustyfiles.exe is gone or was stopped before its end
 Function un.Registration
   ; (32-bit programs are shown another CLSID key)
@@ -328,6 +334,10 @@ Function un.Registration
   ${If} $3 == '"$INSTDIR\'
     DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "Qomra"
   ${EndIf}
+  !insertmacro FORGET_NAME "rustyfiles.exe"
+  !insertmacro FORGET_NAME "rustyfiles-shellguard.exe"
+  !insertmacro FORGET_NAME "argus.exe"
+  !insertmacro FORGET_NAME "uninstall.exe"
   ClearErrors
   SetRegView 32
 FunctionEnd
