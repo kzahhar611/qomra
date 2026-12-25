@@ -11,6 +11,7 @@ mod look;
 pub(crate) mod search;
 mod routine;
 mod setup;
+mod setup_parts;
 #[cfg(windows)]
 pub mod speed_cli;
 mod steps;
@@ -113,4 +114,12 @@ impl Render for NotYet {
             .child(div().text_base().font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(para(self.0.title())))
             .child(div().text_sm().text_color(p.text_secondary).child(para(tr("الميزة دي لسه بتتبني، ومش شغالة في نسخة التجربة دي.", "This feature is still being built. It does not work in this test version."))))
     }
+}
+
+/// What stands under "Start Qomra with Windows", wherever it is offered.
+pub(crate) fn autostart_about() -> &'static str {
+    rf_core::qamra::tr(
+        "في الخلفية من غير نافذة. بعض برامج الحماية ممكن توقف قمرة لو شغّلته",
+        "In the background, without a window. Some antivirus programs may stop Qomra if you turn this on",
+    )
 }

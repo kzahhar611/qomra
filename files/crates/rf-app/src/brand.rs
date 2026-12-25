@@ -44,7 +44,7 @@ pub fn wordmark_nested(x: f32, y: f32, height: f32, ink: &str) -> String {
     body.replace(WORDMARK_INK, ink)
 }
 
-fn render_svg_image(svg: &str, height_px: u32) -> Option<Arc<RenderImage>> {
+pub(crate) fn render_svg_image(svg: &str, height_px: u32) -> Option<Arc<RenderImage>> {
     use resvg::{tiny_skia, usvg};
     let tree = usvg::Tree::from_data(svg.as_bytes(), &usvg::Options::default()).ok()?;
     let size = tree.size();

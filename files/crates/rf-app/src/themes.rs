@@ -21,7 +21,7 @@ use gpui_kit::Hsla;
 use crate::theme::Palette;
 
 mod fonts;
-pub use fonts::{personal_fonts, prepare_font};
+pub use fonts::{heading_font, personal_fonts, prepare_font, prepare_heading_font};
 
 /// The palette's colours a theme may set, by their names in `theme.toml`.
 pub const COLOR_KEYS: &[&str] = &[

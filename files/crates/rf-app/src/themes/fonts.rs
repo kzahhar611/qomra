@@ -29,6 +29,33 @@ pub fn personal_fonts(cx: &App) -> Vec<String> {
     names
 }
 
+/// Qomra's font for large headings, which comes with its own theme.
+const HEADINGS: &str = "Alexandria";
+static HEADING: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+pub fn heading_font() -> Option<&'static str> {
+    HEADING.get().map(String::as_str)
+}
+
+pub fn prepare_heading_font(cx: &mut App) {
+    if HEADING.get().is_some() {
+        return;
+    }
+    let Some(folder) = dir().map(|d| d.join("qamra")) else { return };
+    let job = cx.background_spawn(async move { read_faces(&folder, HEADINGS) });
+    cx.spawn(async move |cx| {
+        let faces = job.await;
+        cx.update(|cx| match register(cx, HEADINGS, faces) {
+            Some(name) => {
+                let _ = HEADING.set(name);
+                cx.refresh_windows();
+            }
+            None => log::warn!("theme: the font for headings is not there, headings use the interface's own"),
+        });
+    })
+    .detach();
+}
+
 pub fn prepare_font(cx: &mut App) {
     let Some(theme) = current() else { return };
     let Some(family) = theme.font.clone() else { return };

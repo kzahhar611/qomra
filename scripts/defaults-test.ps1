@@ -69,6 +69,21 @@ function Next($process) {
       if ($e) { $r = $e.Current.BoundingRectangle; [U]::Click([int]($r.X + $r.Width / 2), [int]($r.Y + $r.Height / 2)); return } }
   }
 }
+# a switch of the step, as a screen reader finds it
+function Switch-Of($process, $names) {
+  $root = [System.Windows.Automation.AutomationElement]::RootElement
+  $mine = New-Object System.Windows.Automation.PropertyCondition ([System.Windows.Automation.AutomationElement]::ProcessIdProperty), $process.Id
+  foreach ($name in $names) {
+    $named = New-Object System.Windows.Automation.PropertyCondition ([System.Windows.Automation.AutomationElement]::NameProperty), $name
+    foreach ($w in $root.FindAll('Children', $mine)) { foreach ($e in $w.FindAll('Descendants', $named)) {
+      $t = $null; if ($e.TryGetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern, [ref]$t)) { return @{ on = [string]$t.Current.ToggleState; at = $e.Current.BoundingRectangle } } } }
+  }
+}
+function Press($s) { [U]::Click([int]($s.at.X + $s.at.Width / 2), [int]($s.at.Y + $s.at.Height / 2)) }
+function Run-Value { ([string](Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -ErrorAction SilentlyContinue).Qomra).StartsWith($us, 'OrdinalIgnoreCase') }
+$withWindows = 'Start Qomra with Windows', 'ابدأ قمرة مع Windows'; $asAdmin = 'Always run the task manager as administrator', 'شغّل مدير المهام دايمًا بصلاحيات المسؤول'
+# from the first step to "Defaults"
+function To-Defaults($process) { for ($n = 0; $n -lt 6; $n++) { if ($s = Switch-Of $process $withWindows) { return $s }; Next $process; Start-Sleep 5 }; Switch-Of $process $withWindows }
 $env:RUST_LOG = 'info'
 Get-Process | Where-Object { $_.MainWindowHandle -ne 0 -and $_.ProcessName -ne 'explorer' } | ForEach-Object { [U]::ShowWindow($_.MainWindowHandle, 6) | Out-Null }
 try {
@@ -76,13 +91,18 @@ try {
   Check 'installing alone makes Qomra the default for nothing' (@(Left | Where-Object { $_ -notmatch '^task' }).Count -eq 0)
 
   # the setup window, with "Continue" on every step
+  # (what an older install left on waits for the step)
+  New-Item -ItemType Directory -Force (Split-Path $settings) | Out-Null
+  $older = @(if (Test-Path $settings) { Get-Content $settings }) | Where-Object { ($_ -split ' = ')[0] -notin 'catch_explorer_windows', 'dock_enabled' }
+  @('catch_explorer_windows = true', 'dock_enabled = true') + $older | Set-Content $settings
   $env:QAMRA_SETUP = '1'; $p = Start-Qomra 'defaults-setup'; Start-Sleep 10; Shot 'defaults-0'
+  Check 'folders and the Dock an older install left on wait for the step' (-not (On 'catch_explorer_windows') -and -not (On 'dock_enabled') -and (Test-Path "$env:APPDATA\Qomra\settings.before-setup.toml"))
+  $s = To-Defaults $p; Check 'a screen reader finds the start with Windows, switched off' ($s -and $s.on -eq 'Off')
   for ($i = 1; $i -le 8 -and -not (On 'catch_explorer_windows'); $i++) { Next $p; Start-Sleep 6; Shot "defaults-$i" }
   $env:QAMRA_SETUP = '0'
   Check 'the step turns on folders in Qomra' (Until 30 { On 'catch_explorer_windows' })
   Check 'the step gives Ctrl+Shift+Esc to Qomra''s task manager' (Until 10 { On 'qomra_task_key' })
-  Check 'the step starts Qomra with Windows' (Until 30 { ([string](Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -ErrorAction SilentlyContinue).Qomra).StartsWith($us, 'OrdinalIgnoreCase') })
-  Start-Sleep 5; Shot 'defaults-applied'
+  Start-Sleep 10; Shot 'defaults-applied'; Check 'the step does not start Qomra with Windows by itself' (-not (Run-Value))
   Check 'the step registers nothing to open folders' (None)
   Check 'the step replaces nothing of Windows'' and installs no service' (-not (Service) -and -not (Get-ItemProperty $ifeo -ErrorAction SilentlyContinue).Debugger)
   Check 'the program that applied it still runs' (-not $p.HasExited)
@@ -108,9 +128,19 @@ try {
     Remove-Item "$env:APPDATA\Qomra\qamra-setup-defaults" -ErrorAction SilentlyContinue
     $off = 'language', 'theme', 'catch_explorer_windows', 'qomra_task_key'
     @("language = `"$l`"", "theme = `"$t`"") + ($kept | Where-Object { $o = ($_ -split ' = ')[0]; $o -notin $off }) | Set-Content $settings
-    $p = Start-Qomra "look-$l-$t"; Start-Sleep 10; for ($i = 1; $i -le 4; $i++) { Next $p; Start-Sleep 5 }; Shot "look-$l-$t"; Stop-Qomra
+    $p = Start-Qomra "look-$l-$t"; Start-Sleep 10; for ($i = 1; $i -le 4; $i++) { Shot "step-$l-$t-$i"; Next $p; Start-Sleep 5 }; Shot "look-$l-$t"
+    # (the task manager's program away: what cannot be done says so)
+    $s = Switch-Of $p $asAdmin; Rename-Item "$app\argus.exe" 'argus.kept'
+    if ($s) { Press $s; Start-Sleep 1; Next $p; Start-Sleep 6 }; Shot "not-done-$l-$t"; Rename-Item "$app\argus.kept" 'argus.exe'; Stop-Qomra
   } }
   $env:QAMRA_SETUP = '0'; $kept | Set-Content $settings
+
+  # the start with Windows, chosen by hand
+  Stop-Qomra; $env:QAMRA_SETUP = '1'; $p = Start-Qomra 'defaults-autostart'; Start-Sleep 10
+  $s = To-Defaults $p; if ($s) { Press $s; Start-Sleep 2; $s = Switch-Of $p $withWindows }; Shot 'autostart-on'
+  Check 'the switch says it is on once pressed' ($s -and $s.on -eq 'On'); Next $p; Start-Sleep -Milliseconds 700; Shot 'autostart-applying'
+  Check 'chosen by hand, Qomra starts with Windows' (Until 30 { Run-Value })
+  $env:QAMRA_SETUP = '0'
 
   # what an older version left goes at the next start, and whoever had it keeps folders in Qomra
   foreach ($old in 'whole', 'half undone') {

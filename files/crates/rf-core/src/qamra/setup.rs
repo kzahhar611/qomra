@@ -220,14 +220,13 @@ impl Part {
 /// One for each of [`Part::ALL`].
 pub type Parts = [bool; 5];
 
-/// What the switches stand at before anyone touched them. The first time the three that make Qomra the default are offered on, beside
-/// what is on already; later the step shows what is.
+/// What the switches stand at before anyone touched them. The first time folders and the task manager are offered on, beside what
+/// is on already; later the step shows what is. The start with Windows is not: an antivirus stopped Qomra for it (2026-12-25).
 pub fn offered(first_time: bool, now: Parts) -> Parts {
     let mut p = now;
     if first_time {
         p[Part::Files as usize] = true;
         p[Part::Tasks as usize] = true;
-        p[Part::Autostart as usize] = true;
     }
     p
 }
@@ -305,8 +304,9 @@ mod tests {
     #[test]
     fn continue_changes_only_what_is_not_so_already() {
         let first = offered(true, Parts::default());
-        assert_eq!(first, [true, true, false, false, true]);
-        assert_eq!(changes(first, Parts::default()), [(Part::Files, true), (Part::Tasks, true), (Part::Autostart, true)]);
+        assert_eq!(first, [true, true, false, false, false], "the start with Windows waits to be chosen");
+        assert!(offered(true, [false, false, false, false, true])[Part::Autostart as usize], "and stays on where it is on");
+        assert_eq!(changes(first, Parts::default()), [(Part::Files, true), (Part::Tasks, true)]);
         assert!(arguments(&changes(first, Parts::default())).is_empty(), "what is offered on asks for no administrator");
         assert_eq!(changes(first, first), []);
         assert_eq!(offered(false, Parts::default()), Parts::default(), "someone who turned them off is not asked again");

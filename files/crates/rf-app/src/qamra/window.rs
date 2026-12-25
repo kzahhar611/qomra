@@ -57,6 +57,8 @@ struct ToolWindow {
     glass: crate::glass_watch::WindowGlass,
     frame_dark: Option<bool>,
     titled: String,
+    /// The name in the setup's title bar, and what it was drawn for.
+    lockup: Option<((bool, bool, u32), Option<(f32, std::sync::Arc<RenderImage>)>)>,
 }
 
 /// Whether the tool shows in a window rather than in a tab of the files window: its window is open already, or it is the recorder.
@@ -91,7 +93,7 @@ pub fn open_as(kind: Kind, wanted: Size<Pixels>, view: impl FnOnce(&mut Window, 
             // over a files window with glass, the glass must not bend this window's picture
             crate::glass::keep_out_of_capture(crate::look::window::hwnd_of(window));
             let view = view(window, cx);
-            cx.new(|_| ToolWindow { kind, view, glass: Default::default(), frame_dark: None, titled: String::new() })
+            cx.new(|_| ToolWindow { kind, view, glass: Default::default(), frame_dark: None, titled: String::new(), lockup: None })
         });
         match opened {
             Ok((h, _)) => {
@@ -144,6 +146,30 @@ impl Render for ToolWindow {
             }
         }
         self.glass.sync(theme::window_glass(), p.dark, theme::cleartype_material(WindowBackgroundAppearance::MicaBackdrop), window, cx, |w: &mut ToolWindow| &mut w.glass);
+        // (the setup has a page of its own tone and Qomra's name in a higher bar, as it was designed)
+        let setup = self.kind == Kind::Setup;
+        let named = setup.then(|| {
+            let of = (tr("ar", "en") == "ar", p.dark, (window.scale_factor() * 100.) as u32);
+            if self.lockup.as_ref().is_none_or(|(k, _)| *k != of) {
+                self.lockup = Some((of, super::setup_parts::lockup(of.0, of.1, window.scale_factor())));
+            }
+            self.lockup.as_ref().and_then(|(_, i)| i.clone())
+        });
+        if let Some(Some((wide, name))) = named {
+            return v_flex()
+                .relative()
+                .size_full()
+                .bg(p.window_bg)
+                .text_color(p.text)
+                .child(
+                    TitleBar::new().h(px(48.)).bg(p.card_bg).border_color(super::setup_parts::tones(&p).line).child(
+                        div().id("setup-name").role(Role::Image).aria_label(title).px_1().flex_shrink_0().child(img(name).w(px(wide)).h(px(36.))),
+                    ),
+                )
+                .child(div().flex_1().min_h_0().child(self.view.clone()))
+                .children(crate::fluent_menu::current(window, cx))
+                .children(crate::prompt::current(window, cx));
+        }
         v_flex()
             .relative()
             .size_full()

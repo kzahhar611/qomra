@@ -14,7 +14,8 @@ use rf_core::qamra::setup::{Flow, Looked, Mark, Part, Parts, Said, Step, Verdict
 use rf_core::qamra::{Page, setup, tr};
 use rf_core::steps;
 
-use super::cleaning::parts::{Look, badge, button, check, sub, title, words};
+use super::cleaning::parts::{Look, check, title};
+use super::setup_parts::{State, act, row as line_row, said, toggle, tones};
 use super::{assistant, look, window as tool_window};
 use crate::i18n::Lang;
 use crate::settings::{self, Settings, ThemePref};
@@ -58,6 +59,7 @@ pub fn open(cx: &mut App) {
             log::warn!("setup: could not remember that it was shown: {e}");
         }
     });
+    crate::themes::prepare_heading_font(cx);
     tool_window::open_as(
         tool_window::Kind::Setup,
         size(px(1200.), px(800.)),
@@ -158,10 +160,7 @@ fn part_about(part: Part) -> &'static str {
         ),
         Part::Sensors => tr("محتاج خدمة قمرة، وبيثبّت برنامج التشغيل PawnIO", "Needs Qomra's service and installs the PawnIO driver"),
         Part::Admin => tr("عشان يوصل للبرامج اللي Windows بيحميها", "So it can manage programs Windows protects"),
-        Part::Autostart => tr(
-            "في الخلفية من غير نافذة، عشان الاتنين اللي فوق يشتغلوا من أول ما تفتح الجهاز",
-            "In the background, without a window, so the two above work as soon as you sign in",
-        ),
+        Part::Autostart => super::autostart_about(),
     }
 }
 
@@ -470,9 +469,11 @@ impl SetupView {
 
     // -------------------------------------------------------------------------------------------- drawing
 
-    fn line(&self, p: &Palette, cx: &App) -> Div {
+    fn line(&self, wide: Pixels, p: &Palette, cx: &App) -> Div {
+        let t = tones(p);
         let linked = self.linked(cx).is_some();
-        let mut row = h_flex().w_full().flex_wrap().items_center().gap_3();
+        // (one line where there is room for it: a step that was skipped has longer words, and the lines between give way)
+        let mut row = h_flex().w_full().when(wide < px(1008.), |d| d.flex_wrap()).items_center().gap_3();
         for (i, s) in Step::ALL.into_iter().enumerate() {
             let mark = self.flow.mark(s, linked);
             let filled = matches!(mark, Mark::Done | Mark::Now);
@@ -484,26 +485,28 @@ impl SetupView {
                 .justify_center()
                 .rounded_full()
                 .border_1()
-                .border_color(if filled { p.accent } else { p.text_tertiary })
-                .text_sm()
+                .border_color(if filled { p.accent } else { t.rail })
+                .text_size(px(14.))
+                .line_height(px(20.))
                 .font_weight(FontWeight::MEDIUM)
-                .map(|d| if filled { d.bg(p.accent).text_color(p.accent_text) } else { d.text_color(p.text_secondary) })
+                .map(|d| if filled { d.bg(p.accent).text_color(p.accent_text) } else { d.bg(p.card_bg).text_color(t.ink) })
                 .map(|d| match mark {
                     Mark::Done => d.child(Icon::new(L::Check).size(px(16.)).text_color(p.accent_text)),
-                    Mark::Skipped => d.child(Icon::new(L::Minus).size(px(16.)).text_color(p.text_secondary)),
+                    Mark::Skipped => d.child(Icon::new(L::Minus).size(px(16.)).text_color(t.ink)),
                     _ => d.child((i + 1).to_string()),
                 });
             let name = step_name(s);
             let label = if mark == Mark::Skipped { format!("{name}: {}", tr("اتخطى", "skipped")) } else { name.to_string() };
             if i > 0 {
-                row = row.child(div().w(px(24.)).h(px(2.)).flex_shrink_0().bg(if s <= self.flow.now() { p.accent } else { p.border }));
+                row = row.child(div().w(px(24.)).min_w(px(8.)).h(px(2.)).bg(if s <= self.flow.now() { p.accent } else { t.rail }));
             }
             row = row.child(
-                h_flex().gap_2().items_center().child(dot).child(
+                h_flex().flex_shrink_0().gap_2().items_center().child(dot).child(
                     div()
-                        .text_sm()
+                        .text_size(px(14.))
+                        .line_height(px(20.))
                         .when(mark == Mark::Now, |d| d.font_weight(FontWeight::MEDIUM))
-                        .text_color(if mark == Mark::Now { p.text } else { p.text_secondary })
+                        .text_color(if mark == Mark::Now { p.text } else { t.ink })
                         .child(para(label)),
                 ),
             );
@@ -514,8 +517,8 @@ impl SetupView {
     fn heading(a: impl Into<Para>, b: impl Into<Para>, p: &Palette) -> Div {
         v_flex()
             .gap_2()
-            .child(div().text_size(px(30.)).line_height(px(40.)).font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(para(a)))
-            .child(div().text_base().text_color(p.text_secondary).child(para(b)))
+            .child(div().text_size(px(30.)).line_height(px(40.)).font_weight(FontWeight::SEMIBOLD).when_some(crate::themes::heading_font(), |d, f| d.font_family(f)).text_color(p.text).child(para(a)))
+            .child(div().text_size(px(16.)).line_height(px(24.)).text_color(tones(p).ink).child(para(b)))
     }
 
     /// A card of which one is chosen.
@@ -533,12 +536,12 @@ impl SetupView {
             .bg(if on { p.selection } else { p.card_bg })
             // (the same room either way: choosing moves nothing)
             .border_2()
-            .border_color(if on { p.accent } else { p.border })
+            .border_color(if on { p.accent } else { tones(p).line })
             .cursor_pointer()
             .tab_index(0)
             .hover(|s| s.border_color(p.accent))
             .on_click(cx.listener(move |v, _, w, cx| run(v, w, cx)))
-            .child(words(name, about, p))
+            .child(said(name, about, p))
             .child(
                 div()
                     .size(px(20.))
@@ -547,7 +550,8 @@ impl SetupView {
                     .items_center()
                     .justify_center()
                     .rounded_full()
-                    .border_1()
+                    .border_2()
+                    .bg(p.card_bg)
                     .border_color(if on { p.accent } else { p.text_tertiary })
                     .when(on, |d| d.child(div().size(px(10.)).rounded_full().bg(p.accent))),
             )
@@ -650,31 +654,21 @@ impl SetupView {
             Verdict::Partial => (tr("تقدر تكمّل", "You can go on"), tr("فيه حاجة محتاجة تبص عليها، وتقدر ترجع لها بعدين.", "Something below needs a look. You can come back to it later.")),
         };
         let unknown = tr("Windows ما ردش علينا في دي", "Windows gave no answer to this");
-        let row = |icon: L, name: &'static str, said: Said, [checking, good, attention]: [&'static str; 3], fix: Option<AnyElement>| {
-            let (text, state) = match said {
-                Said::Checking => (checking, tr("بنفحص", "Checking")),
-                Said::Good => (good, tr("تمام", "Good")),
-                Said::Attention => (attention, tr("محتاج انتباه", "Needs attention")),
-                Said::Unknown => (unknown, tr("مش متاح", "Not available")),
+        let row = |name: &'static str, found: Said, [checking, good, attention]: [&'static str; 3], fix: Option<AnyElement>| {
+            let (text, state, word) = match found {
+                Said::Checking => (checking, State::Wait, tr("بنفحص", "Checking")),
+                Said::Good => (good, State::Good, tr("تمام", "Good")),
+                Said::Attention => (attention, State::Warn, tr("محتاج انتباه", "Needs attention")),
+                Said::Unknown => (unknown, State::Unknown, tr("مش متاح", "Not available")),
             };
-            h_flex()
-                .w_full()
-                .min_h(px(72.))
-                .gap_4()
-                .px_4()
-                .py_3()
-                .items_center()
-                .rounded(px(12.))
-                .bg(p.card_bg)
-                .border_1()
-                .border_color(p.border)
-                .child(Icon::new(icon).size(px(20.)).text_color(p.text_secondary))
-                .child(words(name, text, p))
-                .children(fix.filter(|_| said == Said::Attention))
-                .child(badge(state, said == Said::Attention, p))
+            line_row(72., 16., p)
+                .child(state.icon(p))
+                .child(said(name, text, p))
+                .child(state.badge(word, p))
+                .children(fix.filter(|_| found == Said::Attention))
         };
-        let fix = |id: &'static str, label: &'static str, page: &'static str| Some(button(id, label, Look::Link, true, p).on_click(move |_, _, _| windows_settings(page)).into_any_element());
-        let free_up = button("su-clean", tr("فضّي مساحة", "Free up space"), Look::Link, true, p)
+        let fix = |id: &'static str, label: &'static str, page: &'static str| Some(act(id, label, Look::Plain, true, p).on_click(move |_, _, _| windows_settings(page)).into_any_element());
+        let free_up = act("su-clean", tr("فضّي مساحة", "Free up space"), Look::Plain, true, p)
             .on_click(cx.listener(|_, _, _, cx| tool_window::open(Page::Cleaning, WeakEntity::new_invalid(), cx)))
             .into_any_element();
         v_flex().gap(px(28.)).child(Self::heading(a, b, p)).child(
@@ -682,14 +676,12 @@ impl SetupView {
                 .w_full()
                 .gap_3()
                 .child(row(
-                    L::Monitor,
                     tr("إصدار Windows", "Windows version"),
                     l.windows,
                     [tr("بنشوف الإصدار", "Reading the version"), tr("الإصدار مناسب لقمرة", "This version works with Qomra"), tr("الإصدار أقدم من المطلوب", "This version is too old")],
                     fix("su-updates", tr("افتح التحديثات", "Open updates"), "ms-settings:windowsupdate"),
                 ))
                 .child(row(
-                    L::HardDrive,
                     tr("المساحة الفاضية", "Free space"),
                     l.room,
                     [
@@ -700,14 +692,12 @@ impl SetupView {
                     Some(free_up),
                 ))
                 .child(row(
-                    L::Globe,
                     tr("الإنترنت", "Internet"),
                     l.internet,
                     [tr("بنتأكد من الاتصال", "Checking the connection"), tr("متصل", "Connected"), tr("مفيش اتصال دلوقتي", "No connection right now")],
                     fix("su-net", tr("إعدادات الشبكة", "Network settings"), "ms-settings:network-status"),
                 ))
                 .child(row(
-                    L::Package,
                     tr("المكونات", "Components"),
                     l.parts,
                     [
@@ -776,15 +766,14 @@ impl SetupView {
                 )
             })
             .children(self.wanted.map(|who| {
-                sub(
+                div().text_size(px(16.)).line_height(px(24.)).text_color(tones(p).ink).child(para(
                     tr(
                         "هننزّل {x} من المصدر الرسمي، بمثبّت {y} نفسه في نافذة قدامك. لو موجود عندك، مش هننزّل حاجة.",
                         "We download {x} from the official source, with {y}'s own installer in a window you can see. If you have it, nothing is downloaded.",
                     )
                     .replace("{x}", who.client())
                     .replace("{y}", who.company()),
-                    p,
-                )
+                ))
             }))
     }
 
@@ -804,49 +793,35 @@ impl SetupView {
             .gap(px(28.))
             .child(Self::heading(tr("المساعد اتربط", "Your assistant is connected"), tr("بيقترح بس، وإنت اللي بتوافق.", "It only suggests. You approve."), p))
             .child(
-                h_flex()
-                    .w_full()
-                    .min_h(px(72.))
-                    .gap_4()
-                    .px_4()
-                    .py_3()
-                    .items_center()
-                    .rounded(px(12.))
-                    .bg(p.card_bg)
-                    .border_1()
-                    .border_color(p.border)
-                    .child(Icon::new(L::CircleCheck).size(px(20.)).text_color(p.accent))
-                    .child(words(who.name(), about, p))
-                    .child(badge(tr("تمام", "Good"), false, p)),
+                line_row(72., 16., p).child(State::Good.icon(p)).child(said(who.name(), about, p)).child(State::Good.badge(tr("تمام", "Good"), p)),
             )
             .child(
                 h_flex().child(
-                    button("su-unlink", tr("افصل الحساب", "Disconnect"), Look::Plain, true, p).on_click(move |_, window, cx| a.update(cx, |a, cx| a.ask_unlink(true, window, cx))),
+                    act("su-unlink", tr("افصل الحساب", "Disconnect"), Look::Plain, true, p).on_click(move |_, window, cx| a.update(cx, |a, cx| a.ask_unlink(true, window, cx))),
                 ),
             )
     }
 
     fn defaults_step(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
         let d = &self.defaults;
-        let row = || h_flex().w_full().min_h(px(70.)).gap_4().px_4().py_3().items_center().rounded(px(8.)).bg(p.card_bg).border_1().border_color(p.border);
         if !d.doing.is_empty() {
             let mut rows = v_flex().w_full().gap_3();
             for (part, on, fate) in d.doing.iter().copied() {
-                let (icon, ink, state) = match fate {
-                    Fate::Waiting if !part.asks() => (L::LoaderCircle, p.text_secondary, tr("شغالين", "Working")),
-                    Fate::Waiting => (L::LoaderCircle, p.text_secondary, tr("مستنيك", "Waiting")),
-                    Fate::Done => (L::CircleCheck, p.accent, tr("تمام", "Good")),
-                    Fate::Declined | Fate::Failed => (L::TriangleAlert, p.danger, tr("ما اتعملش", "Not done")),
+                let (state, word) = match fate {
+                    Fate::Waiting if !part.asks() => (State::Wait, tr("شغالين", "Working")),
+                    Fate::Waiting => (State::Wait, tr("مستنيك", "Waiting")),
+                    Fate::Done => (State::Good, tr("تمام", "Good")),
+                    Fate::Declined | Fate::Failed => (State::Warn, tr("ما اتعملش", "Not done")),
                 };
                 let not = matches!(fate, Fate::Declined | Fate::Failed);
                 rows = rows.child(
-                    row()
-                        .child(Icon::new(icon).size(px(20.)).text_color(ink))
-                        .child(words(part_name(part), part_fate(part, on, fate), p))
-                        .child(badge(state, not, p))
+                    line_row(72., 16., p)
+                        .child(state.icon(p))
+                        .child(said(part_name(part), part_fate(part, on, fate), p))
+                        .child(state.badge(word, p))
                         .when(not, |r| {
                             r.child(
-                                button(("su-retry", part as usize), tr("جرّب تاني", "Try again"), Look::Plain, !d.busy(), p)
+                                act(("su-retry", part as usize), tr("جرّب تاني", "Try again"), Look::Plain, !d.busy(), p)
                                     .on_click(cx.listener(|v, _, w, cx| v.set_defaults(true, w, cx))),
                             )
                         }),
@@ -865,7 +840,7 @@ impl SetupView {
             };
             return v_flex().gap(px(28.)).child(Self::heading(a, b, p)).child(rows);
         }
-        let group = |name: &'static str| v_flex().w_full().gap_2().child(div().text_sm().font_weight(FontWeight::MEDIUM).text_color(p.text).child(para(name)));
+        let group = |name: &'static str| v_flex().w_full().gap_2().child(div().text_size(px(14.)).line_height(px(20.)).font_weight(FontWeight::MEDIUM).text_color(p.text).child(para(name)));
         let mut instead = group(tr("قمرة بدل Windows", "Qomra instead of Windows"));
         let mut tasks = group(tr("مدير المهام", "Task manager"));
         let on = d.wanted.unwrap_or_default();
@@ -883,11 +858,11 @@ impl SetupView {
                     cx.notify();
                 }
             };
-            let one = row()
+            let one = line_row(70., 20., p)
                 .id(id)
                 .when(known, |r| r.cursor_pointer().on_click(cx.listener(move |v, _, _, cx| flip(v, cx))))
-                .child(words(part_name(part), part_about(part), p))
-                .child(super::editor::switch(switch_id, on[part as usize], p).aria_label(part_name(part)).when(!known, |s| s.opacity(0.45)).on_click(cx.listener(move |v, _, _, cx| {
+                .child(said(part_name(part), part_about(part), p))
+                .child(toggle(switch_id, part_name(part), on[part as usize], known, p).on_click(cx.listener(move |v, _, _, cx| {
                     // (the row would turn it back)
                     cx.stop_propagation();
                     flip(v, cx);
@@ -910,7 +885,7 @@ impl SetupView {
 
     fn ready(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
         let linked = self.linked(cx).is_some();
-        let mut cards = h_flex().w_full().flex_wrap().items_stretch().gap_4();
+        let mut cards = h_flex().w_full().flex_wrap().items_stretch().gap_6();
         for (id, icon, name, about, label, page) in [
             ("su-scan", L::HardDrive, tr("القرص مليان بإيه؟", "What fills your disk?"), tr("شوف أكبر الفولدرات والملفات المكررة.", "See the biggest folders and duplicate files."), tr("افحص المساحة", "Scan storage"), Page::Cleaning),
             ("su-pc", L::Activity, tr("إيه اللي مبطّأ الجهاز؟", "What slows your PC?"), tr("راجع البرامج اللي بتفتح مع Windows.", "Review apps that start with Windows."), tr("افحص الجهاز", "Check the PC"), Page::Assistant),
@@ -919,16 +894,16 @@ impl SetupView {
             cards = cards.child(
                 v_flex()
                     .w(px(304.))
-                    .gap_3()
-                    .p_4()
+                    .gap_4()
+                    .p_6()
                     .rounded(px(12.))
                     .bg(p.card_bg)
                     .border_1()
-                    .border_color(p.border)
-                    .child(Icon::new(icon).size(px(24.)).text_color(p.accent))
-                    .child(div().text_base().font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(para(name)))
-                    .child(div().flex_1().text_sm().text_color(p.text_secondary).child(para(about)))
-                    .child(h_flex().child(button(id, label, Look::Plain, true, p).on_click(cx.listener(move |v, _, w, cx| v.first_task(page, w, cx))))),
+                    .border_color(tones(p).line)
+                    .child(Icon::new(icon).size(px(32.)).text_color(tones(p).mark))
+                    .child(div().text_size(px(20.)).line_height(px(28.)).font_weight(FontWeight::MEDIUM).text_color(p.text).child(para(name)))
+                    .child(div().flex_1().text_size(px(14.)).line_height(px(20.)).text_color(tones(p).ink).child(para(about)))
+                    .child(h_flex().child(act(id, label, Look::Plain, true, p).on_click(cx.listener(move |v, _, w, cx| v.first_task(page, w, cx))))),
             );
         }
         v_flex()
@@ -944,7 +919,7 @@ impl SetupView {
     /// The buttons at the bottom: the way on first.
     fn actions(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
         let step = self.flow.now();
-        let big = |id: &'static str, label: &'static str, look: Look, on: bool| button(id, label, look, on, p).min_h(px(44.)).text_base();
+        let big = |id: &'static str, label: &'static str, look: Look, on: bool| act(id, label, look, on, p);
         let go_on = |label: &'static str, cx: &mut Context<Self>| big("su-next", label, Look::Primary, true).on_click(cx.listener(|v, _, w, cx| v.next(w, cx)));
         let again = |label: &'static str, look: Look, cx: &mut Context<Self>| big("su-again", label, look, true).on_click(cx.listener(|v, _, _, cx| v.look_at_pc(cx)));
         let carry_on = tr("كمّل", "Continue");
@@ -985,7 +960,11 @@ impl SetupView {
             Step::Defaults if self.defaults.doing.is_empty() => {
                 let on = self.defaults.wanted.is_some();
                 row = row.child(big("su-next", carry_on, Look::Primary, on).when(on, |d| {
-                    d.on_click(cx.listener(|v, _, w, cx| {
+                    d.on_click(cx.listener(|v, e: &ClickEvent, w, cx| {
+                        // (the second press of a double click on the step before is no choice)
+                        if e.click_count() > 1 {
+                            return;
+                        }
                         let nothing = v.defaults.wanted.is_some_and(|w| setup::changes(w, v.defaults.now).is_empty());
                         if nothing { v.next(w, cx) } else { v.set_defaults(false, w, cx) }
                     }))
@@ -1036,12 +1015,14 @@ impl Render for SetupView {
             Step::Defaults => self.defaults_step(&p, cx),
             Step::Ready => self.ready(&p, cx),
         };
+        // (the choices of the defaults fill the window)
+        let full = self.flow.now() == Step::Defaults && self.defaults.doing.is_empty();
         let column = || div().w_full().max_w(px(1008.)).mx_auto().px_6();
         v_flex()
             .size_full()
             .text_color(p.text)
-            .child(column().pt(px(36.)).pb(px(28.)).child(self.line(&p, cx)))
+            .child(column().pt(px(36.)).pb(if full { px(24.) } else { px(28.) }).child(self.line(window.viewport_size().width, &p, cx)))
             .child(div().id("su-body").flex_1().min_h_0().w_full().overflow_y_scroll().track_scroll(&self.scroll).child(column().pb_6().child(inner)))
-            .child(column().pt_4().pb(px(32.)).child(self.actions(&p, cx)))
+            .child(column().pt_4().pb(if full { px(20.) } else { px(32.) }).child(self.actions(&p, cx)))
     }
 }

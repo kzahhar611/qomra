@@ -282,7 +282,7 @@ impl Item {
             ),
             Item::Dialogs => (L::FolderOpen, t!("Aç / Kaydet pencereleri"), t!("Diğer programların dosya açma ve kaydetme pencereleri rustyfiles ile açılır")),
             Item::Background => (L::Zap, t!("Arka planda çalış"), t!("Pencere kapanınca da hazır bekler; klasörler birkaç kat hızlı açılır")),
-            Item::StartWithWindows => (L::Power, t!("Windows ile başlat"), t!("Oturum açılınca arka planda başlar")),
+            Item::StartWithWindows => (L::Power, t!("Windows ile başlat"), crate::qamra::autostart_about()),
             Item::Admin => (
                 L::ShieldCheck,
                 t!("Yönetici izni gereken özellikler"),
