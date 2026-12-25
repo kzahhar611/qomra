@@ -164,8 +164,31 @@ jobs:
           path: shots
           if-no-files-found: warn
           retention-days: 14
+  defender-scan:
+    needs: setup
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: qomra-setup
+          path: scan
+      - name: Scan the setup with Microsoft Defender
+        shell: pwsh
+        run: |
+          Start-Service WinDefend -ErrorAction SilentlyContinue
+          $m = Get-ChildItem "$env:ProgramData\Microsoft\Windows Defender\Platform\*\MpCmdRun.exe" -ErrorAction SilentlyContinue | Sort-Object FullName | Select-Object -Last 1
+          if (-not $m) { $m = Get-Item "$env:ProgramFiles\Windows Defender\MpCmdRun.exe" }
+          & $m.FullName -SignatureUpdate | Select-Object -Last 1
+          Get-MpComputerStatus | Format-List AMServiceEnabled, AntivirusSignatureVersion, AntivirusSignatureLastUpdated
+          # the scanner itself is tried first, on the harmless standard test file
+          $e = Join-Path $pwd 'eicar.txt'; [IO.File]::WriteAllText($e, 'X5O!P%@AP[4\PZX54(P^)7CC)7}$' + 'EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*')
+          & $m.FullName -Scan -ScanType 3 -File $e -DisableRemediation | Out-Null; $works = $LASTEXITCODE
+          & $m.FullName -Scan -ScanType 3 -File (Join-Path $pwd 'scan') -DisableRemediation; $found = $LASTEXITCODE
+          "RESULT test file: $works (2 = found, as it should), setup: $found (0 = nothing found)"
+          if ($works -ne 2 -or $found -ne 0) { exit 1 }; exit 0
   draft:
-    needs: [version, install-test, update-test, defaults-test]
+    needs: [version, install-test, update-test, defaults-test, defender-scan]
     if: github.ref_type == 'tag'
     runs-on: ubuntu-latest
     timeout-minutes: 5
