@@ -1021,8 +1021,10 @@ impl Render for SetupView {
         v_flex()
             .size_full()
             .text_color(p.text)
-            .child(column().pt(px(36.)).pb(if full { px(24.) } else { px(28.) }).child(self.line(window.viewport_size().width, &p, cx)))
-            .child(div().id("su-body").flex_1().min_h_0().w_full().overflow_y_scroll().track_scroll(&self.scroll).child(column().pb_6().child(inner)))
+            .child(column().pt(px(36.)).pb(if full { px(12.) } else { px(16.) }).child(self.line(window.viewport_size().width, &p, cx)))
+            .child(div().id("su-body").flex_1().min_h_0().w_full().overflow_y_scroll().track_scroll(&self.scroll)
+                // (12 of the room above is inside: the marks over Arabic letters stand higher than their line and were cut off)
+                .child(column().pt_3().pb_6().child(inner)))
             .child(column().pt_4().pb(if full { px(20.) } else { px(32.) }).child(self.actions(&p, cx)))
     }
 }
