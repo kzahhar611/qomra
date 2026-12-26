@@ -126,7 +126,7 @@ pub(crate) fn edit(index: Option<usize>, window: &mut Window, cx: &mut App) {
                     .justify_between()
                     .gap_3()
                     .child(div().text_sm().text_color(palette.text).child(tx("Açılır menüde göster", "Show in menu")))
-                    .child(crate::settings_view::switch("command-in-menu", &palette, *in_menu.read(cx), move |_, cx| {
+                    .child(crate::settings_view::named_switch(&tx("Açılır menüde göster", "Show in menu"), "command-in-menu", &palette, *in_menu.read(cx), move |_, cx| {
                         menu_flag.update(cx, |value, cx| {
                             *value = !*value;
                             cx.notify();

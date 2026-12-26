@@ -64,7 +64,7 @@ pub fn open(cx: &mut App) {
         tool_window::Kind::Setup,
         size(px(1200.), px(800.)),
         |_, cx| {
-            cx.new(|_| SetupView {
+            cx.new(|cx| SetupView {
                 flow: Flow::default(),
                 scroll: ScrollHandle::new(),
                 look: None,
@@ -73,6 +73,8 @@ pub fn open(cx: &mut App) {
                 looked: Looked::default(),
                 asked: 0,
                 defaults: Defaults::default(),
+                asking: None,
+                ask_focus: cx.focus_handle(),
             })
             .into()
         },
@@ -92,6 +94,16 @@ struct SetupView {
     /// Counts the looks at the PC: an answer to an older one is dropped.
     asked: u64,
     defaults: Defaults,
+    /// The question before the task manager's service is installed, over the "Defaults" step.
+    asking: Option<Asking>,
+    ask_focus: FocusHandle,
+}
+
+/// Which of the question's two buttons Enter presses, and whether the keyboard moved there (then it has a ring).
+#[derive(Clone, Copy, Default)]
+struct Asking {
+    without: bool,
+    ring: bool,
 }
 
 /// The "Defaults" step (SC-08). Nothing changes before "Continue".
@@ -158,10 +170,25 @@ fn part_about(part: Part) -> &'static str {
             "مع Ctrl+Shift+Esc، طول ما قمرة شغالة. مش محتاج موافقة المسؤول",
             "With Ctrl+Shift+Esc, while Qomra is running. Needs no administrator approval",
         ),
-        Part::Sensors => tr("محتاج خدمة قمرة، وبيثبّت برنامج التشغيل PawnIO", "Needs Qomra's service and installs the PawnIO driver"),
+        Part::Sensors => tr(
+            "محتاج خدمة قمرة وبرنامج التشغيل PawnIO. بعض برامج الحماية ممكن توقف قمرة لو شغّلته",
+            "Needs Qomra's service and the PawnIO driver. Some antivirus programs may stop Qomra if you turn this on",
+        ),
         Part::Admin => tr("عشان يوصل للبرامج اللي Windows بيحميها", "So it can manage programs Windows protects"),
         Part::Autostart => super::autostart_about(),
     }
+}
+
+/// What is about to be installed, what an antivirus may do then, and the way back.
+fn service_text() -> &'static str {
+    tr(
+        "هيتثبّت على جهازك:\n· خدمة قمرة: شغالة في الخلفية وبتبدأ مع Windows، وبتخلّي البرامج اللي على حسابك تتحكم في عمليات وخدمات Windows من غير ما تطلب موافقة كل مرة.\n· برنامج التشغيل PawnIO: بيقرا حساسات المعالج.\n\nبعض برامج الحماية ممكن توقف قمرة وقت التثبيت. لو ده حصل، سيب الاختيار ده مقفول.\n\nعشان تشيلهم بعدين: الخدمة من الأذونات في إعدادات مدير المهام، وبرنامج PawnIO من التطبيقات في إعدادات Windows.",
+        "This will be installed on your PC:\n· Qomra's service: runs in the background, starts with Windows, and lets programs on your account control Windows processes and services without asking each time.\n· The PawnIO driver: reads the processor's sensors.\n\nSome antivirus programs may stop Qomra during the install. If that happens, leave this option off.\n\nTo remove them later: the service from Permissions in the task manager's settings, and PawnIO from Apps in Windows Settings.",
+    )
+}
+
+fn shade(down: f32, blur: f32, spread: f32, color: Hsla) -> BoxShadow {
+    BoxShadow { color, offset: point(px(0.), px(down)), blur_radius: px(blur), spread_radius: px(spread), inset: false }
 }
 
 /// The line under it once "Continue" was pressed.
@@ -300,6 +327,36 @@ impl SetupView {
             });
         })
         .detach();
+    }
+
+    /// "Continue" on the choices: what installs the task manager's service is asked about first, also where Windows itself would not ask
+    /// (Qomra runs as administrator).
+    fn go_on_with_defaults(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(wanted) = self.defaults.wanted else { return };
+        let todo = setup::changes(wanted, self.defaults.now);
+        if todo.contains(&(Part::Sensors, true)) {
+            self.asking = Some(Asking::default());
+            window.focus(&self.ask_focus, cx);
+            cx.notify();
+        } else if todo.is_empty() {
+            self.next(window, cx);
+        } else {
+            self.set_defaults(false, window, cx);
+        }
+    }
+
+    /// The answer to that question. Without the service the other choices are still carried out.
+    fn answer_service(&mut self, install: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.asking.take().is_none() {
+            return;
+        }
+        if install {
+            return self.set_defaults(false, window, cx);
+        }
+        if let Some(w) = &mut self.defaults.wanted {
+            w[Part::Sensors as usize] = false;
+        }
+        self.go_on_with_defaults(window, cx);
     }
 
     /// "Continue" and "Try again" on the "Defaults" step.
@@ -916,6 +973,78 @@ impl SetupView {
             .child(cards)
     }
 
+    /// The question before the task manager's service is installed (SC-08). Escape goes back to the choices.
+    fn service_question(&self, ask: Asking, p: &Palette, cx: &mut Context<Self>) -> Stateful<Div> {
+        let title = tr("تثبّت خدمة قمرة عشان تقرا الحرارة؟", "Install Qomra's service to read the temperature?");
+        let button = |id: &'static str, label: &'static str, look: Look, install: bool, cx: &mut Context<Self>| {
+            act(id, label, look, true, p)
+                // (a shadow takes no room: the button does not move)
+                .when(ask.ring && ask.without != install, |d| d.shadow(vec![shade(0., 0., 2., p.text)]))
+                .on_click(cx.listener(move |v, _, w, cx| v.answer_service(install, w, cx)))
+        };
+        let card = v_flex()
+            .id("su-ask-card")
+            .role(Role::AlertDialog)
+            .aria_label(title)
+            .w(px(520.))
+            .max_w_full()
+            .max_h_full()
+            .p_8()
+            .gap_4()
+            .rounded(px(16.))
+            .bg(p.card_bg)
+            .shadow(vec![shade(24., 64., 0., Hsla { a: 0.24, ..rgb(0x0b151b).into() })])
+            .child(div().flex_shrink_0().text_size(px(20.)).line_height(px(28.)).font_weight(FontWeight::SEMIBOLD).when_some(crate::themes::heading_font(), |d, f| d.font_family(f)).text_color(p.text).child(para(title)))
+            .child(div().id("su-ask-body").min_h_0().overflow_y_scroll().text_size(px(16.)).line_height(px(24.)).text_color(tones(p).ink).child(para(service_text())))
+            .child(
+                h_flex()
+                    .flex_shrink_0()
+                    .flex_wrap()
+                    .gap_3()
+                    .child(button("su-ask-yes", tr("ثبّت وكمّل", "Install and continue"), Look::Primary, true, cx))
+                    .child(button("su-ask-no", tr("كمّل من غيرها", "Continue without it"), Look::Plain, false, cx)),
+            );
+        div()
+            .id("su-ask")
+            .absolute()
+            .inset_0()
+            .p_6()
+            .flex()
+            .items_center()
+            .justify_center()
+            .occlude()
+            .bg(Hsla { a: 0.6, ..rgb(0x0c141a).into() })
+            .track_focus(&self.ask_focus)
+            .key_context(crate::actions::DIALOG_CTX)
+            .on_action(cx.listener(|v, _: &crate::actions::DialogNext, _, cx| v.other_answer(cx)))
+            .on_action(cx.listener(|v, _: &crate::actions::DialogPrev, _, cx| v.other_answer(cx)))
+            .on_key_down(cx.listener(|v, e: &KeyDownEvent, w, cx| {
+                match e.keystroke.key.as_str() {
+                    "escape" => {
+                        v.asking = None;
+                        cx.notify();
+                    }
+                    "left" | "right" | "up" | "down" => v.other_answer(cx),
+                    // (not a held Enter: the press on "Continue" must not answer)
+                    "enter" | "space" if !e.is_held => {
+                        if let Some(a) = v.asking {
+                            v.answer_service(!a.without, w, cx);
+                        }
+                    }
+                    _ => return,
+                }
+                cx.stop_propagation();
+            }))
+            .child(card)
+    }
+
+    fn other_answer(&mut self, cx: &mut Context<Self>) {
+        if let Some(a) = &mut self.asking {
+            *a = Asking { without: !a.without, ring: true };
+            cx.notify();
+        }
+    }
+
     /// The buttons at the bottom: the way on first.
     fn actions(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
         let step = self.flow.now();
@@ -965,8 +1094,7 @@ impl SetupView {
                         if e.click_count() > 1 {
                             return;
                         }
-                        let nothing = v.defaults.wanted.is_some_and(|w| setup::changes(w, v.defaults.now).is_empty());
-                        if nothing { v.next(w, cx) } else { v.set_defaults(false, w, cx) }
+                        v.go_on_with_defaults(w, cx);
                     }))
                 }));
             }
@@ -1018,7 +1146,9 @@ impl Render for SetupView {
         // (the choices of the defaults fill the window)
         let full = self.flow.now() == Step::Defaults && self.defaults.doing.is_empty();
         let column = || div().w_full().max_w(px(1008.)).mx_auto().px_6();
+        let question = self.asking.filter(|_| full).map(|a| self.service_question(a, &p, cx));
         v_flex()
+            .relative()
             .size_full()
             .text_color(p.text)
             .child(column().pt(px(36.)).pb(if full { px(12.) } else { px(16.) }).child(self.line(window.viewport_size().width, &p, cx)))
@@ -1026,5 +1156,6 @@ impl Render for SetupView {
                 // (12 of the room above is inside: the marks over Arabic letters stand higher than their line and were cut off)
                 .child(column().pt_3().pb_6().child(inner)))
             .child(column().pt_4().pb(if full { px(20.) } else { px(32.) }).child(self.actions(&p, cx)))
+            .children(question)
     }
 }

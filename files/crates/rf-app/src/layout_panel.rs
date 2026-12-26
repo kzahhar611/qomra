@@ -188,6 +188,7 @@ fn render(v: &Entity<FolderView>, owner: AnyWindowHandle, dual: Rc<Cell<bool>>, 
 
     // ---- switches
     let row = |label: &str, control: AnyElement| {
+        crate::settings_view::name_switch(label);
         h_flex().px_4().h(px(44.)).items_center().child(div().flex_1().text_sm().child(label.to_string())).child(control)
     };
     let w_hidden = weak.clone();

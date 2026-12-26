@@ -82,6 +82,16 @@ function Switch-Of($process, $names) {
 function Press($s) { [U]::Click([int]($s.at.X + $s.at.Width / 2), [int]($s.at.Y + $s.at.Height / 2)) }
 function Run-Value { ([string](Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -ErrorAction SilentlyContinue).Qomra).StartsWith($us, 'OrdinalIgnoreCase') }
 $withWindows = 'Start Qomra with Windows', 'ابدأ قمرة مع Windows'; $asAdmin = 'Always run the task manager as administrator', 'شغّل مدير المهام دايمًا بصلاحيات المسؤول'
+$heat = 'Read processor temperature and power', 'اقرا حرارة المعالج واستهلاكه'; $yes = 'Install and continue', 'ثبّت وكمّل'; $no = 'Continue without it', 'كمّل من غيرها'
+$folder = "$env:ProgramFiles\Qomra Privileged"
+# a button by its name, where a screen reader finds it
+function Button-Of($process, $names) {
+  $mine = New-Object System.Windows.Automation.PropertyCondition ([System.Windows.Automation.AutomationElement]::ProcessIdProperty), $process.Id
+  foreach ($name in $names) {
+    $named = New-Object System.Windows.Automation.PropertyCondition ([System.Windows.Automation.AutomationElement]::NameProperty), $name
+    foreach ($w in [System.Windows.Automation.AutomationElement]::RootElement.FindAll('Children', $mine)) { $e = $w.FindFirst('Descendants', $named); if ($e) { return @{ at = $e.Current.BoundingRectangle } } }
+  }
+}
 # from the first step to "Defaults"
 function To-Defaults($process) { for ($n = 0; $n -lt 6; $n++) { if ($s = Switch-Of $process $withWindows) { return $s }; Next $process; Start-Sleep 5 }; Switch-Of $process $withWindows }
 $env:RUST_LOG = 'info'
@@ -129,11 +139,24 @@ try {
     $off = 'language', 'theme', 'catch_explorer_windows', 'qomra_task_key'
     @("language = `"$l`"", "theme = `"$t`"") + ($kept | Where-Object { $o = ($_ -split ' = ')[0]; $o -notin $off }) | Set-Content $settings
     $p = Start-Qomra "look-$l-$t"; Start-Sleep 10; for ($i = 1; $i -le 4; $i++) { Shot "step-$l-$t-$i"; Next $p; Start-Sleep 5 }; Shot "look-$l-$t"
+    # the question before the service is installed: Escape goes back to the choices, and "without it" installs nothing
+    $h = Switch-Of $p $heat; if ($h) { Press $h; Start-Sleep 1; Next $p; Start-Sleep 2 }; Shot "ask-$l-$t"
+    Check "$l $t`: Qomra asks before it installs the service" ([bool](Button-Of $p $yes)); [U]::Keys(0x1B); Start-Sleep 1
+    Check "$l $t`: Escape closes the question and stays on the step" (-not (Button-Of $p $yes) -and (Switch-Of $p $heat).on -eq 'On')
+    Check "$l $t`: nothing was installed" (-not (Service) -and -not (Test-Path $folder)); if ($h) { Press $h; Start-Sleep 1 }
     # (the task manager's program away: what cannot be done says so)
     $s = Switch-Of $p $asAdmin; Rename-Item "$app\argus.exe" 'argus.kept'
     if ($s) { Press $s; Start-Sleep 1; Next $p; Start-Sleep 6 }; Shot "not-done-$l-$t"; Rename-Item "$app\argus.kept" 'argus.exe'; Stop-Qomra
   } }
   $env:QAMRA_SETUP = '0'; $kept | Set-Content $settings
+
+  # the temperature chosen, and then not installed: the rest of the choices are carried out
+  Stop-Qomra; (Get-Content $settings) -replace '^qomra_task_key = true', 'qomra_task_key = false' | Set-Content $settings
+  Remove-Item "$env:APPDATA\Qomra\qamra-setup-defaults" -ErrorAction SilentlyContinue
+  $env:QAMRA_SETUP = '1'; $p = Start-Qomra 'defaults-without'; Start-Sleep 10; To-Defaults $p | Out-Null
+  $h = Switch-Of $p $heat; if ($h) { Press $h; Start-Sleep 1; Next $p; Start-Sleep 2 }; $b = Button-Of $p $no; if ($b) { Press $b }; Start-Sleep 5; Shot 'defaults-without'
+  Check 'without the service: the question had its button' ([bool]$b); Check 'without the service: the other choices are on' (Until 15 { On 'qomra_task_key' })
+  Check 'without the service: it is not installed' (-not (Service) -and -not (Test-Path $folder) -and -not $p.HasExited); $env:QAMRA_SETUP = '0'
 
   # the start with Windows, chosen by hand
   Stop-Qomra; $env:QAMRA_SETUP = '1'; $p = Start-Qomra 'defaults-autostart'; Start-Sleep 10
@@ -167,6 +190,19 @@ try {
   Run $Setup '/S /LANG=1033' | Out-Null; Undo-Part; Remove-Item "$app\rustyfiles.exe" -Force
   Run "$app\uninstall.exe" '/S' | Out-Null
   Check 'uninstall without rustyfiles.exe: the folder is gone' (Until 90 { -not (Test-Path $app) }); Clean 'uninstall without rustyfiles.exe'
+
+  # an antivirus takes the service away and leaves its files: they are removed with the program, and without the program nothing is
+  function Orphan { Run "$app\argus.exe" '--qomra-setup +taskmgr' | Out-Null; Run "$app\argus.exe" '--qomra-setup -taskmgr' | Out-Null
+    sc.exe stop QomraPrivileged | Out-Null; Start-Sleep 3; sc.exe delete QomraPrivileged | Out-Null; Get-Process argus-service -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 2
+    Remove-Item "$folder\argus-service.exe" -Force -ErrorAction SilentlyContinue; Get-ChildItem $folder -Force -ErrorAction SilentlyContinue | ForEach-Object { "  left behind: $($_.Name)" } }
+  Run $Setup '/S /LANG=1033' | Out-Null; Orphan
+  Check 'files without a service: the state to try is there' ((Test-Path "$folder\*") -and -not (Service))
+  Rename-Item "$app\argus.exe" 'argus.kept'
+  Check 'files without a service: uninstall without argus.exe stops' ((Run "$app\uninstall.exe" "/S _?=$app") -eq 2)
+  Check 'files without a service: and removed nothing' ((Test-Path "$app\rustyfiles.exe") -and (Test-Path "$folder\*")); Rename-Item "$app\argus.kept" 'argus.exe'
+  Run "$app\uninstall.exe" '/S' | Out-Null
+  Check 'files without a service: uninstall removes the program' (Until 90 { -not (Test-Path $app) })
+  Check 'files without a service: and those files' (Until 10 { -not (Test-Path $folder) }); Clean 'files without a service'
   Shot 'defaults-removed'; $done = $true
 } catch { "stopped: $_"; $_.ScriptStackTrace; Shot 'defaults-stopped' }
 Copy-Item "$env:APPDATA\Qomra\*.log" $Shots -ErrorAction SilentlyContinue

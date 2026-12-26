@@ -1799,7 +1799,7 @@ impl CcView {
                 RadioKind::WiFi => "cc-wifi-switch".into(),
                 RadioKind::Bluetooth => "cc-bluetooth-switch".into(),
             };
-            crate::liquid::switch_track(id, &look.theme, power == RadioPower::On, power == RadioPower::Disabled, move |_, cx| {
+            crate::liquid::switch_track(id, &look.theme, power == RadioPower::On, power == RadioPower::Disabled, Some(title.clone().into()), move |_, cx| {
                 let _ = me.update(cx, |this, cx| this.press_radio(kind, cx));
             })
         });

@@ -23,7 +23,7 @@ jobs:
           TAG: ${{ github.ref_type == 'tag' }}
           ASKED: ${{ contains(github.event.head_commit.message, '[diagnostic]') }}
         run: |
-          v=1.0.0-beta.5; diagnostic=
+          v=1.0.0-beta.6; diagnostic=
           if [ "$TAG" = true ]; then v="${REF#v}"; elif [ "$ASKED" = true ]; then v="$v.diagnostic"; diagnostic=1; fi
           [[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[a-z0-9.]+)?$ ]] || { echo "not a version: $v"; exit 1; }
           echo "version=$v" >> "$GITHUB_OUTPUT"; echo "diagnostic=$diagnostic" >> "$GITHUB_OUTPUT"
@@ -171,7 +171,7 @@ jobs:
     needs: [version, setup]
     if: needs.version.outputs.diagnostic == ''
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

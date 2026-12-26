@@ -433,6 +433,7 @@ pub fn quick_setup(p: &Palette, width: f32, cx: &App) -> AnyElement {
                 window.refresh();
             })
         };
+        crate::settings_view::name_switch(title);
         grid = grid.child(
             h_flex()
                 .gap_3()

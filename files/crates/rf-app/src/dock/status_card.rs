@@ -119,7 +119,7 @@ pub(crate) fn card(p: &Palette, s: &Settings, live: bool) -> Div {
             .child(div().flex_1().min_w_0().text_sm().text_color(if shown { p.text } else { p.text_secondary }).child(name(which)))
             .child(arrow(SharedString::from(format!("dock-status-up-{key}")), p, L::ArrowUp, t!("Yukarı taşı"), step(-1)))
             .child(arrow(SharedString::from(format!("dock-status-down-{key}")), p, L::ArrowDown, t!("Aşağı taşı"), step(1)))
-            .child(switch(SharedString::from(format!("dock-status-shown-{key}")), p, shown, move |_, cx| {
+            .child(crate::settings_view::named_switch(&name(which).to_string(), SharedString::from(format!("dock-status-shown-{key}")), p, shown, move |_, cx| {
                 if live {
                     settings::update(cx, |s| s.dock_status_hidden = status_order::with_hidden(&s.dock_status_hidden, which, !shown));
                 }

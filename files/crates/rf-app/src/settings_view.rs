@@ -6,6 +6,7 @@
 use crate::settings_find::{FIND_PEAK, FIND_PULSES, FIND_PULSE_MS, find_mark_for, pulse_opacity};
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::rc::Rc;
 
 use gpui_kit::assets::IconName as L;
 use gpui_kit::component::{Icon, h_flex, v_flex};
@@ -394,6 +395,7 @@ pub(crate) fn collecting() -> bool {
 
 /// Notes a setting's texts (the card and row builders call it; a no-op outside a search).
 fn note_setting(title: &str, desc: Option<&str>) {
+    name_switch(title);
     COLLECT.with(|c| {
         if let Some(list) = c.borrow_mut().as_mut() {
             let (sub, expander) = COLLECT_AT.with(|a| a.get());
@@ -740,16 +742,50 @@ pub fn go_up(cx: &mut App) -> bool {
 
 // ---------------------------------------------------------------- controls
 
-/// A Windows 11 switch with its state word ("Açık"/"Kapalı") on the left. Over glass the track and the thumb are the liquid ones
-/// (`liquid::switch_track`); the word and the click are the same.
-pub(crate) fn switch(id: impl Into<ElementId>, p: &Palette, on: bool, toggle: impl Fn(&mut Window, &mut App) + 'static) -> AnyElement {
-    let id: ElementId = id.into();
-    let track: AnyElement = if p.liquid {
-        crate::liquid::switch_track(id, p, on, false, toggle)
-    } else {
+thread_local! {
+    // The switches built and not named yet. A row's control is made before the row, so the row that takes it gives its title.
+    static UNNAMED: std::cell::RefCell<Vec<Rc<std::cell::OnceCell<SharedString>>>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Names the switch built last, for a screen reader: the title of the row it stands in. ([`note_setting`] does it for the settings.)
+pub(crate) fn name_switch(title: &str) {
+    UNNAMED.with_borrow_mut(|u| {
+        if let Some(last) = u.pop() {
+            let _ = last.set(title.to_string().into());
+        }
+        u.clear();
+    });
+}
+
+/// [`switch`] for a row that is not one of the settings' own.
+pub(crate) fn named_switch(name: &str, id: impl Into<ElementId>, p: &Palette, on: bool, toggle: impl Fn(&mut Window, &mut App) + 'static) -> AnyElement {
+    let s = switch(id, p, on, toggle);
+    name_switch(name);
+    s
+}
+
+/// The track of a switch. It is drawn after the row around it was built, when its name is known.
+#[derive(IntoElement)]
+struct SwitchTrack {
+    id: ElementId,
+    palette: Palette,
+    on: bool,
+    name: Rc<std::cell::OnceCell<SharedString>>,
+    toggle: Box<dyn Fn(&mut Window, &mut App)>,
+}
+
+impl RenderOnce for SwitchTrack {
+    fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
+        let (p, on, toggle, name) = (&self.palette, self.on, self.toggle, self.name.get().cloned());
+        if p.liquid {
+            return crate::liquid::switch_track(self.id, p, on, false, name, toggle);
+        }
         let knob = if on { p.accent_text } else { p.text_secondary };
         h_flex()
-            .id(id)
+            .id(self.id)
+            .role(Role::Switch)
+            .aria_toggled(if on { Toggled::True } else { Toggled::False })
+            .when_some(name, |d, n| d.aria_label(n))
             .w(px(40.))
             .h(px(20.))
             .px(px(3.))
@@ -763,7 +799,15 @@ pub(crate) fn switch(id: impl Into<ElementId>, p: &Palette, on: bool, toggle: im
             .child(div().size(px(12.)).rounded_full().bg(knob))
             .on_click(move |_, window, cx| toggle(window, cx))
             .into_any_element()
-    };
+    }
+}
+
+/// A Windows 11 switch with its state word ("Açık"/"Kapalı") on the left. Over glass the track and the thumb are the liquid ones
+/// (`liquid::switch_track`); the word and the click are the same.
+pub(crate) fn switch(id: impl Into<ElementId>, p: &Palette, on: bool, toggle: impl Fn(&mut Window, &mut App) + 'static) -> AnyElement {
+    let name = Rc::new(std::cell::OnceCell::new());
+    UNNAMED.with_borrow_mut(|u| u.push(name.clone()));
+    let track = SwitchTrack { id: id.into(), palette: *p, on, name, toggle: Box::new(toggle) };
     h_flex()
         .gap_3()
         .items_center()

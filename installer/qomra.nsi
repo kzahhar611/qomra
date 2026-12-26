@@ -407,6 +407,22 @@ Section "Uninstall"
       SetErrorLevel 2
       Abort
     ${EndIf}
+    ; the service can be gone and its files not (an antivirus took it away): they need an administrator too. "runtime" may be another account's
+    ClearErrors
+    FindFirst $1 $2 "$PROGRAMFILES64\Qomra Privileged\*"
+    ${DoUntil} ${Errors}
+      ${If} $2 != "."
+      ${AndIf} $2 != ".."
+      ${AndIf} $2 != "runtime"
+        FindClose $1
+        MessageBox MB_OK|MB_ICONSTOP "$(missing)" /SD IDOK
+        SetErrorLevel 2
+        Abort
+      ${EndIf}
+      FindNext $1 $2
+    ${Loop}
+    FindClose $1
+    ClearErrors
   ${EndIf}
   ; the programs end, Windows' taskbar comes back, and what Qomra registered or limited in Windows is undone
   ${If} ${FileExists} "$INSTDIR\rustyfiles.exe"
